@@ -1211,6 +1211,14 @@ class OlalaForCausalLM(
             self.lm_head.weight = self.model.embedding.weight
 
         self.logits_processor = LogitsProcessor(config.vocab_size)
+        # The embedding / lm_head carry padding rows past the tokenizer's vocabulary (151936 rows for
+        # 151669 tokens; Megatron pads to 151680 only). Their logits are small but finite, so sampling
+        # at temperature 1 on a flat distribution can emit an id with no text, outside the trainer's
+        # vocabulary (Megatron's embedding lookup then device-asserts). Mask them: `real_vocab_size`
+        # in config.json, or OLALA_REAL_VOCAB_SIZE; 0/unset = no masking (previous behaviour).
+        self.real_vocab_size = int(
+            os.environ.get("OLALA_REAL_VOCAB_SIZE", getattr(config, "real_vocab_size", 0) or 0)
+        )
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
         )
@@ -1273,7 +1281,10 @@ class OlalaForCausalLM(
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
-        return self.logits_processor(self.lm_head, hidden_states)
+        logits = self.logits_processor(self.lm_head, hidden_states)
+        if logits is not None and 0 < self.real_vocab_size < logits.shape[-1]:
+            logits[..., self.real_vocab_size:] = float("-inf")
+        return logits
 
     def update_physical_experts_metadata(
         self,
