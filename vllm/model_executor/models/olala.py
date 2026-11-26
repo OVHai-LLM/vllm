@@ -182,6 +182,9 @@ class OlalaSharedMLP(nn.Module):
         return x
 
 
+_LM_HEAD_FP32 = os.environ.get("OLALA_LM_HEAD_FP32", "0") == "1"
+
+
 @functools.cache
 def _int8_skip_layers() -> frozenset[int]:
     raw = os.environ.get("OLALA_INT8_SKIP_LAYERS", "")
@@ -1269,7 +1272,13 @@ class OlalaForCausalLM(
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
-        logits = self.logits_processor(self.lm_head, hidden_states)
+        if _LM_HEAD_FP32 and get_tensor_model_parallel_world_size() == 1:
+            # OLALA_LM_HEAD_FP32=1: fp32 logits (bf16 x bf16 GEMM, fp32 output), not rounded to bf16: the
+            # bf16 logits differ by one bf16 ulp from another implementation's on a fraction of the tokens.
+            logits = torch.mm(hidden_states, self.lm_head.weight.t(), out_dtype=torch.float32)
+            logits = logits[..., : self.logits_processor.org_vocab_size]
+        else:
+            logits = self.logits_processor(self.lm_head, hidden_states)
         if logits is not None and 0 < self.real_vocab_size < logits.shape[-1]:
             logits[..., self.real_vocab_size:] = float("-inf")
         return logits
