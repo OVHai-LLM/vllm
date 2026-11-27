@@ -40,6 +40,13 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.olala.fallback import warn_slow_path
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.triton_utils import tl, triton
+
+# OLALA_TPA_Q_FP32=1: the attention q pre-processing as the Megatron trainer computes it -- one rounding after the
+# zero-centered RMSNorm (TENorm: x * inv * (1 + w) in fp32), the scalable-softmax factor scaler * log(pos) kept in
+# fp32 (Megatron multiplies the bf16 query by the fp32 factor and rounds once). Default: torch eager roundings
+# (bf16 after the norm, after the gain, log(pos) and scaler * log(pos) rounded to bf16), a position-dependent
+# ~0.2-0.4% attention-temperature difference to the trainer.
+_TPA_Q_FP32 = tl.constexpr(os.environ.get("OLALA_TPA_Q_FP32", "0") == "1")
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -572,15 +579,22 @@ def _factor_decode_write_kernel(
     p1 = tl.maximum(pos.to(tl.float32) + 1.0, 1.0)
     if wsize > 0:
         p1 = tl.minimum(p1, wsize)
-    log_pos = tl.log(p1).to(tl.bfloat16).to(tl.float32)
+    if _TPA_Q_FP32:
+        log_pos = tl.log(p1)
+    else:
+        log_pos = tl.log(p1).to(tl.bfloat16).to(tl.float32)
     for j in range(GQ):
         hq = h * GQ + j
         q = tl.load(q_ptr + n * sq_n + hq * D + offs).to(tl.float32)
         inv_q = 1.0 / tl.sqrt(tl.sum(q * q, axis=0) / D + eps)
-        qn = (q * inv_q).to(tl.bfloat16).to(tl.float32)
-        qn = (qn * qw).to(tl.bfloat16).to(tl.float32)
         sc = tl.load(scaler_ptr + hq).to(tl.bfloat16).to(tl.float32)
-        scale = (sc * log_pos).to(tl.bfloat16).to(tl.float32)
+        if _TPA_Q_FP32:
+            qn = (q * inv_q * (1.0 + tl.load(qw_ptr + offs).to(tl.float32))).to(tl.bfloat16).to(tl.float32)
+            scale = sc * log_pos
+        else:
+            qn = (q * inv_q).to(tl.bfloat16).to(tl.float32)
+            qn = (qn * qw).to(tl.bfloat16).to(tl.float32)
+            scale = (sc * log_pos).to(tl.bfloat16).to(tl.float32)
         tl.store(qo_ptr + n * (HKV * GQ * D) + hq * D + offs, (qn * scale).to(tl.bfloat16))
 
 

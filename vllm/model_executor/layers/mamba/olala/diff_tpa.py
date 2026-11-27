@@ -153,6 +153,10 @@ def _token_shift_decode_kernel(
 
 
 
+
+# OLALA_TPA_Q_FP32=1 (eager paths): see tpa_prefill._TPA_Q_FP32
+_TPA_Q_FP32_EAGER = os.environ.get("OLALA_TPA_Q_FP32", "0") == "1"
+
 class OlalaTokenShiftState(nn.Module, MambaBase):
     """Owner of the per-request one-token ``(k_last, v_last)`` buffer.
 
@@ -504,11 +508,14 @@ class OlalaDiffTPAAttention(PluggableLayer):
             pos = (positions.float() + 1.0).clamp_min(1.0)
             wsize = float(getattr(self.config, "sliding_window_size", 0) or 0)
             log_pos = pos.clamp_max(wsize).log() if wsize > 0 else pos.log()
-            scale = self.softmax_scaler.to(q_flat.dtype) * log_pos.to(
-                q_flat.dtype
-            ).unsqueeze(-1)
+            if _TPA_Q_FP32_EAGER:  # fp32 factor, one rounding (the Megatron trainer)
+                scale = self.softmax_scaler.to(q_flat.dtype).float() * log_pos.unsqueeze(-1)
+            else:
+                scale = self.softmax_scaler.to(q_flat.dtype) * log_pos.to(
+                    q_flat.dtype
+                ).unsqueeze(-1)
             q_flat = q_flat.view(n, self.num_attention_heads_local, self.head_dim)
-            q_flat = (q_flat * scale.unsqueeze(-1)).reshape(n, self.q_size_local)
+            q_flat = (q_flat * scale.unsqueeze(-1)).to(q_flat.dtype).reshape(n, self.q_size_local)
 
         attn_out = self.attn(q_flat, k_flat, v_flat)  # (N, H_local*D)
 
@@ -533,6 +540,9 @@ class OlalaDiffTPAAttention(PluggableLayer):
         pos = (positions.float() + 1.0).clamp_min(1.0)
         wsize = float(getattr(self.config, "sliding_window_size", 0) or 0)
         log_pos = pos.clamp_max(wsize).log() if wsize > 0 else pos.log()
+        if _TPA_Q_FP32_EAGER:
+            scale = self.softmax_scaler.to(q.dtype).float() * log_pos.unsqueeze(-1)
+            return (q * scale.unsqueeze(-1)).to(q.dtype)
         scale = self.softmax_scaler.to(q.dtype) * log_pos.to(q.dtype).unsqueeze(-1)
         return q * scale.unsqueeze(-1)
 
