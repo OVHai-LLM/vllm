@@ -18,6 +18,13 @@ import torch
 from vllm.model_executor.layers.mamba.olala import fa4_softcap
 from vllm.triton_utils import tl, triton
 
+# OLALA_TPA_Q_FP32=1: the attention q pre-processing as the Megatron trainer computes it -- one rounding after the
+# zero-centered RMSNorm (TENorm: x * inv * (1 + w) in fp32), the scalable-softmax factor scaler * log(pos) kept in
+# fp32 (Megatron multiplies the bf16 query by the fp32 factor and rounds once). Default: torch eager roundings
+# (bf16 after the norm, after the gain, log(pos) and scaler * log(pos) rounded to bf16), a position-dependent
+# ~0.2-0.4% attention-temperature difference to the trainer.
+_TPA_Q_FP32 = tl.constexpr(os.environ.get("OLALA_TPA_Q_FP32", "0") == "1")
+
 
 @triton.jit
 def _tpa_rows_kernel(
@@ -136,15 +143,21 @@ def _tpa_q_kernel(
     d = tl.arange(0, D)
     x = tl.load(q_ptr + t * rs + h[:, None] * D + d[None, :], mask=hm[:, None], other=0.0).to(tl.float32)
     inv = 1.0 / tl.sqrt(tl.sum(x * x, axis=1) / D + eps)
-    y = (x * inv[:, None]).to(tl.bfloat16).to(tl.float32)
-    w = (tl.load(w_ptr + d).to(tl.float32) + 1.0).to(tl.bfloat16).to(tl.float32)
-    y = (y * w[None, :]).to(tl.bfloat16).to(tl.float32)
+    if _TPA_Q_FP32:
+        y = (x * inv[:, None] * (tl.load(w_ptr + d).to(tl.float32) + 1.0)[None, :]).to(tl.bfloat16).to(tl.float32)
+    else:
+        y = (x * inv[:, None]).to(tl.bfloat16).to(tl.float32)
+        w = (tl.load(w_ptr + d).to(tl.float32) + 1.0).to(tl.bfloat16).to(tl.float32)
+        y = (y * w[None, :]).to(tl.bfloat16).to(tl.float32)
     pos = tl.load(pos_ptr + t).to(tl.float32) + 1.0
     pos = tl.maximum(pos, 1.0)
     if HAS_WS:
         pos = tl.minimum(pos, wsize)
-    lp = tl.log(pos).to(tl.bfloat16).to(tl.float32)
-    sc = (tl.load(scaler_ptr + h, mask=hm, other=0.0).to(tl.bfloat16).to(tl.float32) * lp).to(tl.bfloat16).to(tl.float32)
+    if _TPA_Q_FP32:
+        sc = tl.load(scaler_ptr + h, mask=hm, other=0.0).to(tl.bfloat16).to(tl.float32) * tl.log(pos)
+    else:
+        lp = tl.log(pos).to(tl.bfloat16).to(tl.float32)
+        sc = (tl.load(scaler_ptr + h, mask=hm, other=0.0).to(tl.bfloat16).to(tl.float32) * lp).to(tl.bfloat16).to(tl.float32)
     o = y * sc[:, None]
     if HAS_OUT_SCALE:
         o = o * out_scale
