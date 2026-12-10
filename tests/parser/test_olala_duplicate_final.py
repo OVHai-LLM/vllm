@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Olala parsers: streamed content must equal non-streamed content.
+"""Olala parsers: streamed content and tool calls must equal non-streamed ones.
 
 The model sometimes writes the final channel twice before <|im_end|>:
 
@@ -10,6 +10,9 @@ The model sometimes writes the final channel twice before <|im_end|>:
 Non-streaming keeps the first final channel only. Streaming used to return
 "XX" glued together (and, at some chunkings, the second copy lost its first
 token), which broke code answers served through a streaming gateway.
+
+Also: a tools channel that arrives in the same delta as the final marker
+used to be dropped in streaming.
 """
 
 import os
@@ -120,7 +123,7 @@ def _streamed(parser_cls, tokenizer, text, tools, chunk):
     return content.strip(), list(calls.values())
 
 
-@pytest.mark.parametrize("chunk", [1, 2, 3, 5])
+@pytest.mark.parametrize("chunk", [1, 2, 3, 5, 10_000])
 @pytest.mark.parametrize(
     "text",
     [ONE_FINAL, TWO_FINALS, TWO_FINALS_DIFFERENT],
@@ -132,13 +135,11 @@ def test_streamed_content_keeps_first_final_only(parser_cls, tokenizer, text, ch
     assert _streamed(parser_cls, tokenizer, text, None, chunk) == expected
 
 
-def test_whole_output_in_one_delta(parser_cls, tokenizer):
-    # Reasoning parser state machine: both final channels in a single delta.
-    assert _streamed(parser_cls, tokenizer, TWO_FINALS, None, 10_000) == (CODE, [])
-
-
-@pytest.mark.parametrize("chunk", [1, 3])
-def test_final_then_tools_unchanged(parser_cls, tokenizer, chunk):
+@pytest.mark.parametrize("chunk", [1, 2, 3, 5, 10_000])
+def test_final_then_tools(parser_cls, tokenizer, chunk):
+    # chunk=10_000: the final marker and the whole tools channel arrive in one
+    # delta. The reasoning parser used to keep only the final channel's text
+    # from that delta, so the tool parser never saw the tools channel.
     expected = _non_streamed(parser_cls, tokenizer, FINAL_THEN_TOOLS, TOOLS)
     assert expected == ("Let me call it.", [("get", '{"a": 1}')])
     assert _streamed(parser_cls, tokenizer, FINAL_THEN_TOOLS, TOOLS, chunk) == expected
