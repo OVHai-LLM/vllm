@@ -59,6 +59,9 @@ class OlalaParser(ReasoningParser):
         self._state = "write-channel"  # write-channel | open-channel | idle
         self._current_channel = "analysis"
         self._buffer: list[int] = []
+        # Set when the first final channel closes. The model sometimes writes a
+        # second final channel; like extract_reasoning(), keep the first only.
+        self._final_closed = False
 
     # ------------------------------------------------------------------
     # xgrammar phase-gating
@@ -190,21 +193,41 @@ class OlalaParser(ReasoningParser):
         delta_token_ids: Sequence[int],
     ) -> "DeltaMessage | None":
         buffers: dict[str, list[int]] = {"analysis": [], "final": []}
+        # Raw text after the final-channel marker, when it completes in this delta.
+        after_final: str | None = None
 
-        for tok_id in delta_token_ids:
+        for i, tok_id in enumerate(delta_token_ids):
             if tok_id == self._channel_start_id:
                 self._state = "open-channel"
                 self._buffer.clear()
             elif tok_id == self._channel_end_id:
                 # Explicit close of the current channel.
+                if self._state == "write-channel" and self._current_channel == "final":
+                    self._final_closed = True
                 self._state = "idle"
             elif tok_id == self._content_id:
                 self._current_channel = self.model_tokenizer.decode(self._buffer)
                 self._state = "write-channel"
                 self._buffer.clear()
+                if self._current_channel == "final":
+                    # Reasoning ends here (is_reasoning_end) and DelegatingParser
+                    # stops calling this parser: it hands the tool parser this
+                    # delta's `content`, then the raw text of the later deltas.
+                    # Return the rest of this delta raw too, so the tool parser
+                    # sees the same text however tokens were grouped into
+                    # deltas. Decoding only the final channel here dropped its
+                    # <|channel_end|> and any tools channel in the same delta:
+                    # a tool call arriving in one delta with the final marker
+                    # was lost.
+                    after_final = self.model_tokenizer.decode(
+                        list(delta_token_ids[i + 1 :])
+                    )
+                    break
             elif self._state == "open-channel":
                 self._buffer.append(tok_id)
             elif self._state == "write-channel":
+                if self._current_channel == "final" and self._final_closed:
+                    continue
                 if (b := buffers.get(self._current_channel)) is not None:
                     b.append(tok_id)
 
@@ -213,9 +236,14 @@ class OlalaParser(ReasoningParser):
             if buffers["analysis"]
             else None
         )
-        content_delta = (
-            self.model_tokenizer.decode(buffers["final"]) if buffers["final"] else None
-        )
+        if after_final is not None:
+            content_delta = after_final or None
+        else:
+            content_delta = (
+                self.model_tokenizer.decode(buffers["final"])
+                if buffers["final"]
+                else None
+            )
 
         if reasoning_delta is None and content_delta is None:
             return None
