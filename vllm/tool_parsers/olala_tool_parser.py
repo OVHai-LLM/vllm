@@ -126,9 +126,18 @@ class OlalaToolParser(ToolParser):
         Same two input shapes as _final_content(), but monotonic and unstripped:
         the result only ever grows as `text` does, so the streaming path can
         diff it against what it has already sent.
+
+        Only a FINAL_MARKER that comes before the first <|channel_end|> opens
+        the user-facing text. In streaming, the reasoning parser has already
+        consumed the first final channel's marker, so a FINAL_MARKER after a
+        <|channel_end|> is a second final channel the model wrote. Splitting
+        on it reset the slice to "" and streamed the second copy right after
+        the first, glued (non-streaming keeps the first final channel only).
         """
-        if self.FINAL_MARKER in text:
-            text = text.split(self.FINAL_MARKER, 1)[1]
+        marker = text.find(self.FINAL_MARKER)
+        channel_end = text.find(self.CHANNEL_END)
+        if marker != -1 and (channel_end == -1 or marker < channel_end):
+            text = text[marker + len(self.FINAL_MARKER) :]
         # The final channel is closed by <|channel_end|>; the tools channel and
         # anything after it are never user-facing text.
         for stop in (self.CHANNEL_END, self.TOOLS_MARKER):
