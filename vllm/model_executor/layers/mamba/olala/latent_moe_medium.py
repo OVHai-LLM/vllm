@@ -28,6 +28,7 @@ from vllm.model_executor.layers.mamba.olala.latent_moe_decode import (
     _latent_moe_epilogue_kernel,
 )
 from vllm.model_executor.layers.mamba.olala.pdl import pdl_kwargs
+from vllm.model_executor.layers.fused_moe.olala_act import act_constexprs, olala_act
 from vllm.triton_utils import tl, triton
 
 MEDIUM_BATCH_MAX_TOKENS = 512
@@ -127,6 +128,10 @@ def _moe_gemm_kernel(
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
     PDL: tl.constexpr = False,
+    ACT: tl.constexpr = 0,
+    PM: tl.constexpr = 0.0,
+    PC: tl.constexpr = 1.0,
+    PPOS: tl.constexpr = False,
 ):
     """Program (row block, N block). Row blocks enumerate every expert's rows in
     BLOCK_SIZE_M chunks (prefix sum over the per-expert counts, done in each
@@ -166,8 +171,7 @@ def _moe_gemm_kernel(
     c_ptrs = c_ptr + entry[:, None] * stride_cm + offs_n[None, :]
     if UP:
         h = acc.to(tl.bfloat16).to(tl.float32)
-        h = tl.maximum(h, 0.0)
-        tl.store(c_ptrs, (h * h).to(tl.bfloat16), mask=rmask[:, None])
+        tl.store(c_ptrs, olala_act(h, ACT, PM, PC, PPOS).to(tl.bfloat16), mask=rmask[:, None])
     else:
         w = tl.load(tw_ptr + entry, mask=rmask, other=0.0)
         tl.store(c_ptrs, acc * w[:, None], mask=rmask[:, None])
@@ -396,6 +400,7 @@ def moe_routed_medium(
         UP=True,
         **up_cfg,
         **pdl_kwargs(),
+        **act_constexprs(),
     )
     part = torch.empty(MK, D2, dtype=torch.float32, device=dev)
     nbm = E + triton.cdiv(MK, down_cfg["BLOCK_SIZE_M"])
@@ -453,5 +458,6 @@ def olala_moe_medium(
         K=top_k,
         num_warps=1,
         **pdl_kwargs(),
+        **act_constexprs(),
     )
     return torch.nn.functional.linear(cat, w_out)

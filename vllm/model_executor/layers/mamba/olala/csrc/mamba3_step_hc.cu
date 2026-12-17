@@ -426,7 +426,8 @@ __global__ void __launch_bounds__(THREADS, Q == 0 ? HC_MINB : HC_MINB16) mamba3_
 #else
     constexpr bool FM = Q != 0 && HC_FASTMATH;
     const float dt = softplus_<FM>(bf2f(hr[2 * D]) + dtb);
-    const float A = fminf(-softplus_<FM>(bf2f(hr[2 * D + 1])), -a.a_floor);
+    const float spa_ = softplus_<FM>(bf2f(hr[2 * D + 1]));  // a_floor < 0: soft floor (Olala 1.1)
+    const float A = a.a_floor >= 0.f ? fminf(-spa_, -a.a_floor) : a.a_floor - spa_;
     const float trap = sigmoid_<FM>(bf2f(hr[2 * D + 2]));
 #endif
     const float alpha = __expf(A * dt), gamma = trap * dt, beta = (1.f - trap) * dt * alpha;

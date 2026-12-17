@@ -23,6 +23,7 @@ import torch
 import torch.nn.functional as F
 
 from vllm.model_executor.layers.mamba.olala.pdl import pdl_kwargs
+from vllm.model_executor.layers.fused_moe.olala_act import act_constexprs, get_activation, olala_act
 from vllm.triton_utils import tl, triton
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.mamba.olala.decode_gemv import decode_gemv
@@ -94,6 +95,10 @@ def _latent_moe_up_kernel(
     HAS_SCALE: tl.constexpr,
     PDL: tl.constexpr = False,
     KP: tl.constexpr = 8,   # next_power_of_2(K)
+    ACT: tl.constexpr = 0,
+    PM: tl.constexpr = 0.0,
+    PC: tl.constexpr = 1.0,
+    PPOS: tl.constexpr = False,
 ):
     """Expert up-projection + relu^2 for one (token, slot k, N-block).
 
@@ -144,8 +149,7 @@ def _latent_moe_up_kernel(
     if HAS_SCALE:
         acc *= tl.load(w1s_ptr + e64 * N + offs_n)
     h = acc.to(tl.bfloat16).to(tl.float32)
-    h = tl.maximum(h, 0.0)
-    h = h * h
+    h = olala_act(h, ACT, PM, PC, PPOS)
     tl.store(h_ptr + pid * N + offs_n, h.to(tl.bfloat16))
 
 
@@ -194,6 +198,10 @@ def _latent_moe_epilogue_kernel(
     BS: tl.constexpr,
     K: tl.constexpr,
     PDL: tl.constexpr = False,
+    ACT: tl.constexpr = 0,
+    PM: tl.constexpr = 0.0,
+    PC: tl.constexpr = 1.0,
+    PPOS: tl.constexpr = False,
 ):
     if PDL:
         tl.extra.cuda.gdc_wait()
@@ -208,8 +216,7 @@ def _latent_moe_epilogue_kernel(
     else:
         so = offs - D2
         v = tl.load(s_ptr + m * S_LD + so).to(tl.bfloat16).to(tl.float32)
-        v = tl.maximum(v, 0.0)
-        tl.store(cat_ptr + m * (D2 + S) + offs, (v * v).to(tl.bfloat16))
+        tl.store(cat_ptr + m * (D2 + S) + offs, olala_act(v, ACT, PM, PC, PPOS).to(tl.bfloat16))
 
 
 @triton.jit
@@ -221,6 +228,10 @@ def _moe_cat_kernel(
     D2: tl.constexpr,
     S: tl.constexpr,
     BS: tl.constexpr,
+    ACT: tl.constexpr = 0,
+    PM: tl.constexpr = 0.0,
+    PC: tl.constexpr = 1.0,
+    PPOS: tl.constexpr = False,
 ):
     m = tl.program_id(0)
     nb = tl.program_id(1)
@@ -231,8 +242,7 @@ def _moe_cat_kernel(
     else:
         so = offs - D2
         a = tl.load(s_ptr + m * S_LD + so).to(tl.float32)
-        a = tl.maximum(a, 0.0)
-        tl.store(cat_ptr + m * (D2 + S) + offs, (a * a).to(tl.bfloat16))
+        tl.store(cat_ptr + m * (D2 + S) + offs, olala_act(a, ACT, PM, PC, PPOS).to(tl.bfloat16))
 
 
 def moe_cat_shared(routed: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
@@ -241,9 +251,15 @@ def moe_cat_shared(routed: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
     S = s.shape[1]
     cat = torch.empty(M, D2 + S, dtype=routed.dtype, device=routed.device)
     _moe_cat_kernel[(M, (D2 + S) // 128)](
-        routed, s, cat, s.stride(0), routed.stride(0), D2=D2, S=S, BS=128, num_warps=1
+        routed, s, cat, s.stride(0), routed.stride(0), D2=D2, S=S, BS=128, num_warps=1,
+        **act_constexprs(),
     )
     return cat
+
+
+def _act_args() -> tuple:
+    a = get_activation()
+    return (a.kind, a.m, a.c, a.positive_only)
 
 
 def olala_moe_small(
@@ -286,7 +302,7 @@ def olala_moe_small(
     ):
         cat = _small_ext().moe_small_int8(
             x_in[:, :D1], router_logits.contiguous(), e_score_bias.float(), w13, w13_scale, w2, w2_scale,
-            x_in[:, D1:], top_k, routed_scale,
+            x_in[:, D1:], top_k, routed_scale, *_act_args(),
         )
         return decode_gemv(cat, w_out)
     h = torch.empty(M * top_k, N1, dtype=hidden.dtype, device=dev)
@@ -296,6 +312,7 @@ def olala_moe_small(
         E=E, D=D1, N=N1, BN=16, BD=triton.next_power_of_2(D1), K=top_k, HAS_SCALE=q13, num_warps=4,
         KP=triton.next_power_of_2(top_k),
         **pdl_kwargs(),
+        **act_constexprs(),
     )
     part = torch.empty(M * top_k, D2, dtype=torch.float32, device=dev)
     _latent_moe_down_partial_kernel[(M * top_k, D2 // 8)](
@@ -308,6 +325,7 @@ def olala_moe_small(
         part, x_in[:, D1:], cat, routed_scale, x_in.stride(0),
         D2=D2, S=S, BS=128, K=top_k, num_warps=1,
         **pdl_kwargs(),
+        **act_constexprs(),
     )
     return decode_gemv(cat, w_out)                    # shared + fc2(routed), one GEMV
 

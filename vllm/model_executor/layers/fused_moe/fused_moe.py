@@ -31,6 +31,7 @@ from vllm.model_executor.layers.fused_moe.utils import (
     resolve_moe_use_td,
     warn_if_moe_use_td_ineffective,
 )
+from vllm.model_executor.layers.fused_moe.olala_act import olala_act
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.triton_utils.allocation import set_triton_allocator
@@ -353,6 +354,11 @@ def fused_moe_kernel(
     USE_TD: tl.constexpr = False,
 
     FUSE_RELU2: tl.constexpr = False,
+    # activation fused when FUSE_RELU2 (olala_act: 0 = relu^2, 1 = Olala 1.1 PowLU)
+    ACT: tl.constexpr = 0,
+    PM: tl.constexpr = 0.0,
+    PC: tl.constexpr = 1.0,
+    PPOS: tl.constexpr = False,
 ):
     """Implements the fused computation for a Mixture of Experts (MOE) using
     token and expert matrices.
@@ -589,8 +595,7 @@ def fused_moe_kernel(
     # Non-gated relu^2 of the w13 output (RELU2_NO_MUL), on the fp32 accumulator:
     # the activation kernel and its round trip through memory are skipped.
     if FUSE_RELU2:
-        accumulator = tl.maximum(accumulator, 0.0)
-        accumulator = accumulator * accumulator
+        accumulator = olala_act(accumulator, ACT, PM, PC, PPOS)
 
     # Router (MoE) weight multiplication:
     # This multiplication MUST be performed in float32 before any precision
@@ -788,6 +793,7 @@ def invoke_fused_moe_triton_kernel(
     block_shape: list[int] | None = None,
     B_bias: torch.Tensor | None = None,
     fuse_relu2: bool = False,
+    fuse_act: dict | None = None,
 ):
     assert topk_weights is not None or not mul_routed_weight
     assert topk_weights is None or topk_weights.stride(1) == 1
@@ -917,6 +923,7 @@ def invoke_fused_moe_triton_kernel(
         USE_TD=use_td,
 
         FUSE_RELU2=fuse_relu2,
+        **(fuse_act or {}),
         **config,
     )
 

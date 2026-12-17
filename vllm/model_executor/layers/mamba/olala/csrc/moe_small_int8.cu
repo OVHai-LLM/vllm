@@ -1,4 +1,5 @@
-// Olala latent MoE, small decode batches (M <= 8 tokens), int8 W8A16 per-channel experts, non-gated relu^2.
+// Olala latent MoE, small decode batches (M <= 8 tokens), int8 W8A16 per-channel experts, non-gated relu^2
+// (Olala 1.0) or PowLU (1.1): `relu(.)^2` below stands for olala_act.
 //   up:   router top-k (sigmoid scores ranked by score + bias, weights normalized over the k winners) per warp,
 //         then h[m, k] = relu(W1[e] @ x[m] * s1[e])^2                                   (bf16, [M * K, N1])
 //   down: cat[m, :D2]   = scale * sum_k w[m, k] * (W2[e] @ h[m, k]) * s2[e]               (bf16)
@@ -13,6 +14,28 @@
 #include <cstdint>
 
 namespace {
+
+// Olala MLP / expert activation (fused_moe/olala_act.py, same rounding points): relu^2 (Olala 1.0, kind 0) or
+// PowLU_m(c x) / c^2 (Olala 1.1, kind 1) = 2^(e log2 u) / (1 + 2^(-u log2 e)), u = c x, e = 1 + m / (sqrt(u) + 1).
+struct OlalaAct { int kind; float m, c, inv_c2; int pos; };
+
+__device__ __forceinline__ float olala_act(float x, const OlalaAct& a) {
+  if (a.kind == 0) {
+    x = fmaxf(x, 0.f);
+    return x * x;
+  }
+  const float u = __bfloat162float(__float2bfloat16(__bfloat162float(__float2bfloat16(x)) * a.c));
+  const float up = fmaxf(u, 1e-12f);
+  const float e = 1.f + __fdividef(a.m, sqrtf(up) + 1.f);
+  float num = exp2f(e * __log2f(up));
+  num = u > 0.f ? num : (a.pos ? 0.f : u * u);
+  const float y = __fdividef(num, 1.f + exp2f(-1.4426950408889634f * u));
+  return __bfloat162float(__float2bfloat16(y)) * a.inv_c2;
+}
+
+static OlalaAct make_act(int64_t kind, double m, double c, bool pos) {
+  return OlalaAct{(int)kind, (float)m, (float)c, (float)(1.0 / (c * c)), pos ? 1 : 0};
+}
 
 __device__ __forceinline__ uint4 ldg128(const int8_t* p) {
   uint4 v;
@@ -101,7 +124,7 @@ template <int D, int EPL, int WARPS>
 __global__ void __launch_bounds__(32 * WARPS) up_kernel(
     const __nv_bfloat16* __restrict__ x, int64_t x_ld, const float* __restrict__ logits,
     const float* __restrict__ bias, const int8_t* __restrict__ w1, const float* __restrict__ s1, int32_t* ids,
-    float* tw, __nv_bfloat16* __restrict__ h, int K, int N1) {
+    float* tw, __nv_bfloat16* __restrict__ h, int K, int N1, OlalaAct act) {
   static_assert(D == 384, "8 lanes x 3 chunks of 16 bytes per row");
   constexpr int E = 32 * EPL;
   const int slot = blockIdx.x, m = slot / K, k = slot % K;
@@ -136,9 +159,8 @@ __global__ void __launch_bounds__(32 * WARPS) up_kernel(
     a += __shfl_xor_sync(0xffffffffu, a, 2);
     a += __shfl_xor_sync(0xffffffffu, a, 4);
     if (j == 0) {
-      float v = __bfloat162float(__float2bfloat16(a * sc_row[r]));
-      v = fmaxf(v, 0.f);
-      h[(int64_t)slot * N1 + row0 + 4 * r + g] = __float2bfloat16(v * v);
+      const float v = __bfloat162float(__float2bfloat16(a * sc_row[r]));
+      h[(int64_t)slot * N1 + row0 + 4 * r + g] = __float2bfloat16(olala_act(v, act));
     }
   }
 }
@@ -149,7 +171,7 @@ template <int N1, int RB>
 __global__ void __launch_bounds__(256) down_kernel(
     const __nv_bfloat16* __restrict__ h, const int32_t* __restrict__ ids, const float* __restrict__ tw,
     const int8_t* __restrict__ w2, const float* __restrict__ s2, const __nv_bfloat16* __restrict__ s, int64_t s_ld,
-    __nv_bfloat16* __restrict__ cat, float scale, int K, int D2, int S) {
+    __nv_bfloat16* __restrict__ cat, float scale, int K, int D2, int S, OlalaAct act) {
   static_assert(N1 == 768 && RB == 8, "16 lanes x 3 chunks of 16 bytes per row, 4 rows per half warp");
   __shared__ float red[8][RB];
   const int m = blockIdx.x, n0 = blockIdx.y * RB;
@@ -191,8 +213,7 @@ __global__ void __launch_bounds__(256) down_kernel(
   const int per = S / gridDim.y;
   for (int i = threadIdx.x; i < per; i += blockDim.x) {
     const int idx = blockIdx.y * per + i;
-    const float v = fmaxf(__bfloat162float(s[m * s_ld + idx]), 0.f);
-    cat[m * out_ld + D2 + idx] = __float2bfloat16(v * v);
+    cat[m * out_ld + D2 + idx] = __float2bfloat16(olala_act(__bfloat162float(s[m * s_ld + idx]), act));
   }
 }
 
@@ -202,7 +223,8 @@ __global__ void __launch_bounds__(256) down_kernel(
 // w2 [E, D2, N1] int8, s2 [E, D2] fp32, s: [M, S] bf16 rows (row stride s_ld). Returns cat [M, D2 + S] bf16.
 torch::Tensor moe_small_int8(torch::Tensor x, torch::Tensor logits, torch::Tensor bias, torch::Tensor w1,
                              torch::Tensor s1, torch::Tensor w2, torch::Tensor s2, torch::Tensor s, int64_t top_k,
-                             double scale) {
+                             double scale, int64_t act_kind, double act_m, double act_c, bool act_pos) {
+  const OlalaAct act = make_act(act_kind, act_m, act_c, act_pos);
   const int M = x.size(0), D = x.size(1), E = w1.size(0), N1 = w1.size(1), D2 = w2.size(1), S = s.size(1);
   TORCH_CHECK(D == 384 && N1 == 768 && D2 == 384 && E == 256 && w2.size(2) == N1, "Olala latent MoE shapes");
   TORCH_CHECK(top_k >= 1 && top_k <= 7 && M >= 1, "top_k in 1..7");
@@ -225,11 +247,11 @@ torch::Tensor moe_small_int8(torch::Tensor x, torch::Tensor logits, torch::Tenso
   up_kernel<384, 8, WARPS><<<dim3(M * top_k, N1 / (16 * WARPS)), 32 * WARPS, 0, stream>>>(
       reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), x.stride(0), logits.data_ptr<float>(),
       bias.data_ptr<float>(), w1.data_ptr<int8_t>(), s1.data_ptr<float>(), ids.data_ptr<int32_t>(),
-      tw.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(h.data_ptr()), top_k, N1);
+      tw.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(h.data_ptr()), top_k, N1, act);
   down_kernel<768, 8><<<dim3(M, D2 / 8), 32 * top_k, 0, stream>>>(
       reinterpret_cast<const __nv_bfloat16*>(h.data_ptr()), ids.data_ptr<int32_t>(), tw.data_ptr<float>(),
       w2.data_ptr<int8_t>(), s2.data_ptr<float>(), reinterpret_cast<const __nv_bfloat16*>(s.data_ptr()),
-      s.stride(0), reinterpret_cast<__nv_bfloat16*>(cat.data_ptr()), (float)scale, top_k, D2, S);
+      s.stride(0), reinterpret_cast<__nv_bfloat16*>(cat.data_ptr()), (float)scale, top_k, D2, S, act);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return cat;
 }

@@ -27,6 +27,7 @@ which does not change any row's result.
 
 import torch
 
+from vllm.model_executor.layers.fused_moe.olala_act import act_constexprs, olala_act
 from vllm.triton_utils import tl, triton
 
 
@@ -55,8 +56,12 @@ def _tile(
     BM: tl.constexpr,
     BI: tl.constexpr,
     ISPLIT: tl.constexpr,
+    ACT: tl.constexpr = 0,
+    PM: tl.constexpr = 0.0,
+    PC: tl.constexpr = 1.0,
+    PPOS: tl.constexpr = False,
 ):
-    """Blocks [i0, i1) of tile t: h = relu^2(A W1^T) kept on chip, acc += h W2^T,
+    """Blocks [i0, i1) of tile t: h = act(A W1^T) (relu^2 or PowLU) kept on chip, acc += h W2^T,
     weighted partial written (whole tile) or atomically added (shared tile)."""
     IS: tl.constexpr = N1 // ISPLIT
     NI: tl.constexpr = IS // BI
@@ -90,8 +95,7 @@ def _tile(
         hp = tl.dot(a0, tl.load(w1_base + i * D1))
         hp = tl.dot(a1, tl.load(w1_base + i * D1 + DC), hp)
         hp = tl.dot(a2, tl.load(w1_base + i * D1 + 2 * DC), hp)
-        h = tl.maximum(hp.to(tl.bfloat16).to(tl.float32), 0.0)
-        h = (h * h).to(tl.bfloat16)
+        h = olala_act(hp.to(tl.bfloat16).to(tl.float32), ACT, PM, PC, PPOS).to(tl.bfloat16)
         acc0 = tl.dot(h, tl.load(w2_base + i), acc0)
         acc1 = tl.dot(h, tl.load(w2_base + i + DC * N1), acc1)
         acc2 = tl.dot(h, tl.load(w2_base + i + 2 * DC * N1), acc2)
@@ -135,6 +139,10 @@ def _fused_moe_kernel(
     BI: tl.constexpr,
     ISPLIT: tl.constexpr,
     SK: tl.constexpr,
+    ACT: tl.constexpr = 0,
+    PM: tl.constexpr = 0.0,
+    PC: tl.constexpr = 1.0,
+    PPOS: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     MK = M * TOPK
@@ -227,6 +235,10 @@ def _fused_moe_kernel(
                 BM,
                 BI,
                 ISPLIT,
+                ACT,
+                PM,
+                PC,
+                PPOS,
             )
             j += i1 - i0
     else:
@@ -255,6 +267,10 @@ def _fused_moe_kernel(
                 BM,
                 BI,
                 ISPLIT,
+                ACT,
+                PM,
+                PC,
+                PPOS,
             )
 
     # ---- 4. last program out resets the counters --------------------------
@@ -279,6 +295,10 @@ def _fused_epilogue_kernel(
     BS: tl.constexpr,
     K: tl.constexpr,
     ISPLIT: tl.constexpr,
+    ACT: tl.constexpr = 0,
+    PM: tl.constexpr = 0.0,
+    PC: tl.constexpr = 1.0,
+    PPOS: tl.constexpr = False,
 ):
     m = tl.program_id(0)
     nb = tl.program_id(1)
@@ -294,8 +314,7 @@ def _fused_epilogue_kernel(
     else:
         so = offs - D2
         v = tl.load(s_ptr + m * S_LD + so).to(tl.bfloat16).to(tl.float32)
-        v = tl.maximum(v, 0.0)
-        tl.store(cat_ptr + m * (D2 + S) + offs, (v * v).to(tl.bfloat16))
+        tl.store(cat_ptr + m * (D2 + S) + offs, olala_act(v, ACT, PM, PC, PPOS).to(tl.bfloat16))
 
 
 # (max tokens, BM, BI, ISPLIT, num_warps, num_stages, programs per SM, stream-K)
@@ -409,8 +428,9 @@ def moe_routed_fused(
         SK=sk,
         num_warps=nw,
         num_stages=ns,
+        **act_constexprs(),
     )
-    ckey = ("k", latent.dtype, router_logits.dtype, dev, BM, BI, ISPLIT, nw, ns, sk)
+    ckey = ("k", latent.dtype, router_logits.dtype, dev, BM, BI, ISPLIT, nw, ns, sk, tuple(act_constexprs().values()))
     if ckey not in _scratch:
         _scratch[ckey] = _fused_moe_kernel.warmup(*args, 1, grid=(1,), **meta)
     sms, resident = _resident_per_sm(_scratch[ckey], dev)
@@ -463,5 +483,6 @@ def olala_moe_fused(
         K=top_k,
         ISPLIT=isplit,
         num_warps=1,
+        **act_constexprs(),
     )
     return torch.nn.functional.linear(cat, w_out)

@@ -141,7 +141,10 @@ template <bool F32> __global__ void __launch_bounds__(THREADS, STEP_MINB) mamba3
       const __nv_bfloat16* hp = a.zxdt + (size_t)b * a.zxdt_stride + (size_t)h * (2 * D + 3) + 2 * D;
       const float v = bf2f(hp[0]) + a.dt_bias[h], av = bf2f(hp[1]), tv = bf2f(hp[2]);
       dt = v > 20.f ? v : logf(1.f + expf(v));
-      A = fminf(-(av > 20.f ? av : logf(1.f + expf(av))), -a.a_floor);
+      {  // a_floor < 0: soft floor A = -(softplus + |a_floor|) (Olala 1.1 actfix layers)
+        const float spa = av > 20.f ? av : logf(1.f + expf(av));
+        A = a.a_floor >= 0.f ? fminf(-spa, -a.a_floor) : a.a_floor - spa;
+      }
       trap = 1.f / (1.f + expf(-tv));
     } else { dt = a.dt[b * H + h]; A = a.A[b * H + h]; trap = a.trap[b * H + h]; }
     const float Dh = a.Dp[h];

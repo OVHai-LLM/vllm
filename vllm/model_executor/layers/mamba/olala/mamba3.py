@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 
 import torch
 import torch.nn.functional as F
@@ -53,7 +54,7 @@ from vllm.model_executor.layers.linear import (
     ReplicatedLinear,
 )
 from vllm.model_executor.layers.mamba.abstract import MambaBase
-from vllm.model_executor.layers.mamba.olala.norm import OlalaNorm
+from vllm.model_executor.layers.mamba.olala.norm import OlalaNorm, OlalaPlainRMSNorm
 from vllm.model_executor.layers.mamba.olala.state import (
     mamba3_state_dtype,
     mamba3_state_shape,
@@ -167,12 +168,17 @@ def _lazy_import_kernels() -> None:
         _mamba3_mimo_hybrid_pools = mamba3_mimo_hybrid_pools
 
 
+def _layer_index(prefix: str) -> int:
+    m = re.search(r"layers\.(\d+)", prefix)
+    return int(m.group(1)) if m else -1
+
+
 @triton.jit
 def _decode_preamble_kernel(
     zxdt_ptr,  # (N, H*(2D+3)) — in_proj output, head-interleaved
     x_ptr,  # out (N, H, D) contiguous, input dtype
     z_ptr,  # out (N, H, D) contiguous, input dtype
-    a_ptr,  # out (N, H) fp32: clamp(-softplus(A), max=-a_floor)
+    a_ptr,  # out (N, H) fp32: clamp(-softplus(A), max=-a_floor); a_floor < 0: -softplus(A) + a_floor (soft)
     dt_ptr,  # out (N, H) fp32: softplus(dt + dt_bias[h])
     trap_ptr,  # out (N, H) fp32: sigmoid(trap)
     dt_bias_ptr,  # (H,)
@@ -200,7 +206,7 @@ def _decode_preamble_kernel(
     sp_a = tl.where(a > 20.0, a, tl.log(1.0 + tl.exp(a)))
     v = dt + tl.load(dt_bias_ptr + h).to(tl.float32)
     sp_dt = tl.where(v > 20.0, v, tl.log(1.0 + tl.exp(v)))
-    tl.store(a_ptr + pid, tl.minimum(-sp_a, -a_floor))
+    tl.store(a_ptr + pid, tl.where(a_floor >= 0, tl.minimum(-sp_a, -a_floor), a_floor - sp_a))
     tl.store(dt_ptr + pid, sp_dt)
     tl.store(trap_ptr + pid, 1.0 / (1.0 + tl.exp(-trap)))
 
@@ -259,7 +265,7 @@ def _decode_preamble_bc_kernel(
         sp_a = tl.where(a > 20.0, a, tl.log(1.0 + tl.exp(a)))
         v = dt + tl.load(dt_bias_ptr + h).to(tl.float32)
         sp_dt = tl.where(v > 20.0, v, tl.log(1.0 + tl.exp(v)))
-        tl.store(a_ptr + pid, tl.minimum(-sp_a, -a_floor))
+        tl.store(a_ptr + pid, tl.where(a_floor >= 0, tl.minimum(-sp_a, -a_floor), a_floor - sp_a))
         tl.store(dt_ptr + pid, sp_dt)
         tl.store(trap_ptr + pid, 1.0 / (1.0 + tl.exp(-trap)))
     else:
@@ -310,7 +316,7 @@ def _prefill_prologue_kernel(
         v = dt + tl.load(dt_bias_ptr + h).to(tl.float32)
         sp_dt = tl.where(v > 20.0, v, tl.log(1.0 + tl.exp(v)))
         tl.store(dt_ptr + h * T + t, sp_dt, mask=tm)
-        tl.store(adt_ptr + h * T + t, tl.minimum(-sp_a, -a_floor) * sp_dt, mask=tm)
+        tl.store(adt_ptr + h * T + t, tl.where(a_floor >= 0, tl.minimum(-sp_a, -a_floor), a_floor - sp_a) * sp_dt, mask=tm)
         tl.store(trap_ptr + h * T + t, trap, mask=tm)
     else:
         # one token per program: its R B rows and R C rows (the bc row is [B (R x S) | C (R x S) | angles])
@@ -361,7 +367,7 @@ def _prefill_prologue_split_kernel(
         sp_dt = tl.where(v > 20.0, v, tl.log(1.0 + tl.exp(v)))
         o = h[None, :] * T + t[:, None]
         tl.store(dt_ptr + o, sp_dt, mask=m)
-        tl.store(adt_ptr + o, tl.minimum(-sp_a, -a_floor) * sp_dt, mask=m)
+        tl.store(adt_ptr + o, tl.where(a_floor >= 0, tl.minimum(-sp_a, -a_floor), a_floor - sp_a) * sp_dt, mask=m)
         tl.store(trap_ptr + o, trap, mask=m)
     else:
         tok = (pid - n_pre).to(tl.int64)
@@ -414,7 +420,17 @@ class OlalaMamba3Mixer(PluggableLayer, MambaBase):
         self.nheads_local = divide(self.nheads, tp)
         self.rope_fraction = 0.5
         self.rotary_dim_divisor = 4
-        self.A_floor = 1e-4
+        # A = clamp(-softplus(A_raw), max=-1e-4). Olala 1.1 (actfix) layers in mamba3_fix_layers (all layers when
+        # it is None) take mamba3_a_floor and, with mamba3_a_floor_soft, the soft form -(softplus(A_raw) + floor).
+        # The kernels get ONE signed value: A_floor >= 0 is the clamp floor, A_floor < 0 the soft floor -A_floor.
+        self.layer_idx = _layer_index(prefix)
+        floor, soft = 1e-4, False
+        fl = float(getattr(config, "mamba3_a_floor", 1e-4))
+        sf = bool(getattr(config, "mamba3_a_floor_soft", False))
+        fix = getattr(config, "mamba3_fix_layers", None)
+        if (fl != 1e-4 or sf) and (fix is None or self.layer_idx in fix):
+            floor, soft = fl, sf
+        self.A_floor = -floor if soft else floor
         split = int(self.d_state * self.rope_fraction)
         if split % 2:
             split -= 1
@@ -510,6 +526,10 @@ class OlalaMamba3Mixer(PluggableLayer, MambaBase):
         self._decode_const_w: tuple[torch.Tensor, ...] | None = None
 
         self._postgate_norm = getattr(config, "mamba3_postgate_norm", False)
+        # Olala 1.1 (actfix): plain-gain fp32 RMSNorm on the gated output of the listed layers
+        self._plain_out_norm = self.layer_idx in (getattr(config, "mamba3_output_norm_layers", None) or [])
+        if self._plain_out_norm:
+            self._postgate_norm = True
         pow2 = lambda n: n > 0 and (n & (n - 1)) == 0  # noqa: E731
         self._hybrid_ok = (
             self.ngroups == 1
@@ -524,8 +544,12 @@ class OlalaMamba3Mixer(PluggableLayer, MambaBase):
             # Per-rank local-shard norm: each rank normalizes only its own
             # d_inner slice, which differs numerically from a global RMSNorm
             # but matches how the mixer output is split.
-            self.output_norm = OlalaNorm(self.d_inner // tp, eps=eps, zero_centered=zc)
-            set_weight_attrs(self.output_norm.norm.weight, head_shard)
+            if self._plain_out_norm:
+                self.output_norm = OlalaPlainRMSNorm(self.d_inner // tp, eps=eps)
+                set_weight_attrs(self.output_norm.weight, head_shard)
+            else:
+                self.output_norm = OlalaNorm(self.d_inner // tp, eps=eps, zero_centered=zc)
+                set_weight_attrs(self.output_norm.norm.weight, head_shard)
 
         # OLALA_SSM_Q16: int16 SSM state + per-half-row scales (state.py); the
         # scales are pool 4. Only the split / hc decode steps and the pooled
@@ -542,7 +566,6 @@ class OlalaMamba3Mixer(PluggableLayer, MambaBase):
             if not (
                 self._hybrid_ok
                 and self._in_proj_cat_ok
-                and not self._postgate_norm
                 and zc
                 and hc_supported(
                     self.nheads_local, self.headdim, self.d_state, self.mimo_dim,
@@ -552,7 +575,7 @@ class OlalaMamba3Mixer(PluggableLayer, MambaBase):
                 raise ValueError(
                     "OLALA_SSM_Q16 needs the Olala 7A1B Mamba3 shapes on one GPU "
                     "(48 heads, headdim 64, d_state 128, mimo 4, 32 angles, "
-                    "zero-centered B/C norms, no post-gate norm)."
+                    "zero-centered B/C norms)."
                 )
 
         self._replay = replay_config()
@@ -568,7 +591,6 @@ class OlalaMamba3Mixer(PluggableLayer, MambaBase):
                     self.num_rope_angles, self.ngroups,
                 )
                 and self._hybrid_ok
-                and not self._postgate_norm
             ):
                 raise ValueError(
                     "OLALA_REPLAY_SSM needs sm_89+ and the Olala 7A1B Mamba3 shapes "
@@ -666,6 +688,30 @@ class OlalaMamba3Mixer(PluggableLayer, MambaBase):
         g: torch.Tensor | None = None,
         h_out: torch.Tensor | None = None,
     ) -> None:
+        if not self._postgate_norm:
+            self._forward_core(hidden_states, out, g, h_out)
+            return
+        # Output-norm layers (Olala 1.1 mamba3_output_norm_layers, mamba3_postgate_norm): every core path (fast
+        # decode steps, direct prefill writes) runs as for the other layers, into a scratch block, then ONE norm
+        # kernel writes `out` for the decode and prefill rows together.
+        y = torch.empty_like(out)
+        self._postgate_norm = False
+        try:
+            self._forward_core(hidden_states, y, g, h_out)
+        finally:
+            self._postgate_norm = True
+        if self._plain_out_norm:
+            self.output_norm(y, out=out)
+        else:
+            out.copy_(self.output_norm(y).to(out.dtype))
+
+    def _forward_core(
+        self,
+        hidden_states: torch.Tensor,
+        out: torch.Tensor,
+        g: torch.Tensor | None = None,
+        h_out: torch.Tensor | None = None,
+    ) -> None:
         _lazy_import_kernels()
 
         attn_metadata = get_forward_context().attn_metadata
@@ -733,6 +779,13 @@ class OlalaMamba3Mixer(PluggableLayer, MambaBase):
                 replay_reset(all_pools, prefill_slots.to(torch.int32))
 
     # -- Projections --------------------------------------------------------
+    def _neg_A(self, A: torch.Tensor) -> torch.Tensor:
+        """A = clamp(-softplus(A_raw), max=-floor), or the soft floor -(softplus(A_raw) + floor) (A_floor < 0)."""
+        sp = F.softplus(A.to(torch.float32))
+        if self.A_floor < 0:
+            return -(sp - self.A_floor)
+        return torch.clamp(-sp, max=-self.A_floor)
+
     def _decode_preamble(self, zxdt, bc, n, H, D, R, S):
         """x/z split + A/dt/trap activations + B/C norms, one launch."""
         x = torch.empty(n, H, D, dtype=zxdt.dtype, device=zxdt.device)
@@ -951,7 +1004,7 @@ class OlalaMamba3Mixer(PluggableLayer, MambaBase):
         B = self.B_norm(B)
         C = self.C_norm(C)
 
-        _A = torch.clamp(-F.softplus(A.to(torch.float32)), max=-self.A_floor)
+        _A = self._neg_A(A)
         DT = F.softplus(dt + self.dt_bias)
         ADT = (_A * DT).permute(0, 2, 1).contiguous()  # (1, H, T)
         DT = DT.permute(0, 2, 1).contiguous()  # (1, H, T)
@@ -1323,7 +1376,7 @@ class OlalaMamba3Mixer(PluggableLayer, MambaBase):
             # kernel needs strides divisible by 8.
             x = x.contiguous()
             z = z.contiguous()
-            _A = torch.clamp(-F.softplus(A.to(torch.float32)), max=-self.A_floor)
+            _A = self._neg_A(A)
             DT = F.softplus(dt.contiguous() + self.dt_bias)
             trap = torch.sigmoid(trap_raw.contiguous())
             B = self.B_norm(B).expand(-1, -1, H, -1)

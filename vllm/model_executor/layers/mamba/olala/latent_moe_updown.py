@@ -23,6 +23,7 @@ from vllm.model_executor.layers.mamba.olala.latent_moe_medium import (
     _route_topk_kernel,
 )
 from vllm.model_executor.layers.mamba.olala.pdl import pdl_kwargs
+from vllm.model_executor.layers.fused_moe.olala_act import act_constexprs, olala_act
 from vllm.triton_utils import tl, triton
 
 UPDOWN_ENABLED = os.environ.get("OLALA_MOE_UPDOWN", "0") == "1"
@@ -51,6 +52,10 @@ def _moe_updown_kernel(
     BI: tl.constexpr,
     BK: tl.constexpr,
     PDL: tl.constexpr = False,
+    ACT: tl.constexpr = 0,
+    PM: tl.constexpr = 0.0,
+    PC: tl.constexpr = 1.0,
+    PPOS: tl.constexpr = False,
 ):
     if PDL:
         tl.extra.cuda.gdc_wait()
@@ -89,9 +94,7 @@ def _moe_updown_kernel(
                 w1_base + (i0 + offs_i)[None, :] * D1 + (k0 + offs_k)[:, None]
             )
             hacc = tl.dot(a, w1, hacc)
-        h = hacc.to(tl.bfloat16).to(tl.float32)
-        h = tl.maximum(h, 0.0)
-        h = (h * h).to(tl.bfloat16)
+        h = olala_act(hacc.to(tl.bfloat16).to(tl.float32), ACT, PM, PC, PPOS).to(tl.bfloat16)
         w2 = tl.load(
             w2_base + offs_d2[None, :] * N1 + (i0 + offs_i)[:, None],
             mask=d2_mask[None, :],
@@ -120,6 +123,10 @@ def _updown_epilogue_kernel(
     K: tl.constexpr,
     ISPLIT: tl.constexpr,
     PDL: tl.constexpr = False,
+    ACT: tl.constexpr = 0,
+    PM: tl.constexpr = 0.0,
+    PC: tl.constexpr = 1.0,
+    PPOS: tl.constexpr = False,
 ):
     if PDL:
         tl.extra.cuda.gdc_wait()
@@ -135,8 +142,7 @@ def _updown_epilogue_kernel(
     else:
         so = offs - D2
         v = tl.load(s_ptr + m * S_LD + so).to(tl.bfloat16).to(tl.float32)
-        v = tl.maximum(v, 0.0)
-        tl.store(cat_ptr + m * (D2 + S) + offs, (v * v).to(tl.bfloat16))
+        tl.store(cat_ptr + m * (D2 + S) + offs, olala_act(v, ACT, PM, PC, PPOS).to(tl.bfloat16))
 
 
 def _config(M: int) -> tuple[int, int, int, int, int]:
@@ -191,11 +197,11 @@ def olala_moe_updown(
     _moe_updown_kernel[(E + triton.cdiv(MK, bm), isplit)](
         x_in, w13, w2, part, tw, rows, cnt, MK, M, x_in.stride(0),
         N1=N1, D1=D1, D2=D2, D2P=triton.next_power_of_2(D2), E=E, TOPK=top_k, ISPLIT=isplit,
-        BLOCK_M=bm, BI=bi, BK=bk, num_warps=nw, **pdl_kwargs(),
+        BLOCK_M=bm, BI=bi, BK=bk, num_warps=nw, **pdl_kwargs(), **act_constexprs(),
     )
     cat = torch.empty(M, D2 + S, dtype=hidden.dtype, device=dev)
     _updown_epilogue_kernel[(M, (D2 + S) // 128)](
         part, x_in[:, D1:], cat, routed_scale, x_in.stride(0), MK,
-        D2=D2, S=S, BS=128, K=top_k, ISPLIT=isplit, num_warps=1, **pdl_kwargs(),
+        D2=D2, S=S, BS=128, K=top_k, ISPLIT=isplit, num_warps=1, **pdl_kwargs(), **act_constexprs(),
     )
     return torch.nn.functional.linear(cat, w_out)

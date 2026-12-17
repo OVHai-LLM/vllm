@@ -43,6 +43,9 @@ class MoEActivation(Enum):
     GELU_NO_MUL = "gelu_no_mul"
     GELU_TANH_NO_MUL = "gelu_tanh_no_mul"
     RELU2_NO_MUL = "relu2_no_mul"
+    # Olala 1.1 PowLU_m(c x) / c^2 (non-gated); m, c and positive_only are the
+    # process-wide Olala activation spec (olala/activation.py). Triton experts only.
+    POWLU_NO_MUL = "powlu_no_mul"
 
     @property
     def is_gated(self) -> bool:
@@ -97,6 +100,7 @@ _CUSTOM_OP_NAMES: dict[MoEActivation, str] = {
     MoEActivation.GELU_NO_MUL: "gelu_and_mul",
     MoEActivation.GELU_TANH_NO_MUL: "gelu_tanh_and_mul",
     MoEActivation.RELU2_NO_MUL: "relu2",
+    MoEActivation.POWLU_NO_MUL: "olala_activation",
 }
 
 _WITHOUT_MUL: dict[MoEActivation, MoEActivation] = {
@@ -133,6 +137,7 @@ _APPLY_MOE_ACTIVATIONS = frozenset(
         MoEActivation.GELU_NO_MUL,
         MoEActivation.GELU_TANH_NO_MUL,
         MoEActivation.RELU2_NO_MUL,
+        MoEActivation.POWLU_NO_MUL,
     }
 )
 
@@ -401,6 +406,10 @@ def apply_moe_activation(
         output.copy_(F.gelu(input, approximate="tanh"))
     elif activation == MoEActivation.RELU2_NO_MUL:
         torch.ops._C.relu_squared(output, input)
+    elif activation == MoEActivation.POWLU_NO_MUL:
+        from vllm.model_executor.layers.fused_moe.olala_act import apply_activation
+
+        apply_activation(input, output)
     else:
         raise ValueError(f"Unsupported FusedMoe activation: {activation}")
 

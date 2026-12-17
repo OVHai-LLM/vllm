@@ -159,7 +159,8 @@ __global__ void __launch_bounds__(THREADS) mamba3_step_split_kernel(const Args a
   for (int b = 0; b < MAXB; ++b) {
     if (b < B) {
       dt[b] = softplus20(raw[b][0] + dtb);
-      const float A = fminf(-softplus20(raw[b][1]), -a.a_floor);
+      const float spa_ = softplus20(raw[b][1]);  // a_floor < 0: soft floor (Olala 1.1)
+      const float A = a.a_floor >= 0.f ? fminf(-spa_, -a.a_floor) : a.a_floor - spa_;
       const float trap = 1.f / (1.f + expf(-raw[b][2]));
       alpha[b] = __expf(A * dt[b]); gamma[b] = trap * dt[b]; beta[b] = (1.f - trap) * dt[b] * alpha[b];
     }

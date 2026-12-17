@@ -38,11 +38,26 @@ from torch import nn
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import get_current_vllm_config, VllmConfig
-from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
+from vllm.distributed import (
+    get_pp_group,
+    get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_reduce,
+)
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
-from vllm.model_executor.layers.activation import ReLUSquaredActivation
-from vllm.model_executor.layers.mamba.olala.decode_gemv import decode_gemv, mm_f32_small, olala_linear
+from vllm.model_executor.layers.mamba.olala.activation import (
+    OlalaActivation,
+    apply_activation,
+    get_activation,
+    set_activation,
+)
+from vllm.model_executor.layers.mamba.olala.decode_gemv import (
+    cat_cols_shared,
+    cat_rows_shared,
+    decode_gemv,
+    mm_f32_small,
+    olala_linear,
+)
 from vllm.model_executor.layers.mamba.olala.geo_linear import (
     GEO_FUSE,
     GEO_LINEAR_MAX_TOKENS,
@@ -107,7 +122,7 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 from vllm.sequence import IntermediateTensors
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import tl, tldevice, triton
 
 logger = init_logger(__name__)
 
@@ -115,7 +130,7 @@ SUPPORTED_LAYER_TYPES = frozenset({"M", "V"})
 
 
 class OlalaMLP(nn.Module):
-    """Dense ReLU² MLP (``fc_1 -> relu² -> fc_2``) in Olala's naming."""
+    """Dense MLP (``fc_1 -> relu² (1.0) / PowLU (1.1) -> fc_2``) in Olala's naming."""
 
     def __init__(self, config, prefix: str = "", quant_config=None):
         super().__init__()
@@ -133,7 +148,7 @@ class OlalaMLP(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.fc_2",
         )
-        self.act_fn = ReLUSquaredActivation()
+        self.act_fn = OlalaActivation()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x, _ = self.fc_1(x)
@@ -173,13 +188,62 @@ class OlalaSharedMLP(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.down_proj",
         )
-        self.act_fn = ReLUSquaredActivation()
+        self.act_fn = OlalaActivation()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x, _ = self.up_proj(x)
         x = self.act_fn(x)
         x, _ = self.down_proj(x)
         return x
+
+
+class OlalaDenseMoE(nn.Module):
+    """Olala 1.1 (actfix) dense MoE layer (``actfix_dense_layers``): ``shared_experts(x) + dense_extra(x)``, two
+    MLPs with the model activation; no router, latent projections nor routed experts (the checkpoint has none)."""
+
+    def __init__(self, config, prefix: str = "", quant_config=None):
+        super().__init__()
+        self.shared_experts = OlalaSharedMLP(
+            hidden_size=config.hidden_size,
+            intermediate_size=config.moe_shared_intermediate_size,
+            prefix=f"{prefix}.shared_experts",
+            quant_config=quant_config,
+        )
+        self.dense_extra = OlalaSharedMLP(
+            hidden_size=config.hidden_size,
+            intermediate_size=config.actfix_dense_extra,
+            prefix=f"{prefix}.dense_extra",
+            quant_config=quant_config,
+        )
+        self.tp_size = get_tensor_model_parallel_world_size()
+        # Single rank, unquantized: ONE MLP over [shared | dense_extra] (the add is the K-concatenation of the down
+        # projections), through the decode GEMVs of olala_linear: 2 GEMMs / GEMVs + 1 activation instead of 4 + 2
+        # + an add. Built after loading (refresh_weight_caches); the four weights become views of the two
+        # concatenations, so in-place reloads stay coherent.
+        self._cat_ok = self.tp_size == 1 and all(
+            isinstance(m.quant_method, UnquantizedLinearMethod) and m.bias is None
+            for mlp in (self.shared_experts, self.dense_extra) for m in (mlp.up_proj, mlp.down_proj)
+        )
+        self._w_up: torch.Tensor | None = None
+        self._w_down: torch.Tensor | None = None
+        self.act_fn = OlalaActivation()
+
+    def refresh_weight_caches(self) -> None:
+        if not self._cat_ok or self._w_up is not None:
+            return  # built once: afterwards the parameters are views of the concatenations
+        # intermediate padded to a multiple of 128 (decode GEMV tiles); act(0) = 0 for relu^2 and PowLU
+        self._w_up = cat_rows_shared([self.shared_experts.up_proj.weight, self.dense_extra.up_proj.weight], 128)
+        self._w_down = cat_cols_shared(
+            [self.shared_experts.down_proj.weight, self.dense_extra.down_proj.weight], 128
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self._w_up is not None:
+            return olala_linear(self.act_fn(olala_linear(x, self._w_up)), self._w_down)
+        y = self.shared_experts(x) + self.dense_extra(x)
+        if self.tp_size > 1:
+            y = tensor_model_parallel_all_reduce(y)
+        return y
 
 
 _LM_HEAD_FP32 = os.environ.get("OLALA_LM_HEAD_FP32", "0") == "1"
@@ -305,7 +369,10 @@ class OlalaLatentMoE(nn.Module):
             use_grouped_topk=False,
             scoring_func="sigmoid",
             e_score_correction_bias=self.gate.e_score_correction_bias,
-            activation=activation_without_mul("relu2"),
+            # relu^2 (Olala 1.0) or PowLU (1.1, Triton experts only)
+            activation=(
+                activation_without_mul("relu2") if get_activation().is_relu2 else "powlu_no_mul"
+            ),
             # Non-gated experts: no separate up projection (vLLM >= 0.33 checks).
             ckpt_names=("up_proj", "down_proj", None),
             routed_scaling_factor=config.moe_routed_scaling_factor,
@@ -371,7 +438,8 @@ class OlalaLatentMoE(nn.Module):
         # Opt-in: medium batches through one persistent kernel (routing,
         # compaction, up, relu^2, down; latent_moe_fused.py).
         self._fused_moe_path = (
-            self._medium_path and os.environ.get("OLALA_MOE_FUSED", "0") == "1"
+            self._medium_path
+            and os.environ.get("OLALA_MOE_FUSED", "0") == "1"
         )
 
         # Decode batches (small / medium paths): the router GEMM is merged
@@ -525,7 +593,10 @@ class OlalaLatentMoE(nn.Module):
                 # shared expert: one relu^2 kernel (this runs eagerly inside the opaque MoE op, where the
                 # native activation is two kernels) and the shared + routed add in the down GEMM (beta = 1)
                 s, _ = self.shared_experts.up_proj(hidden_states)
-                torch.ops._C.relu_squared(s, s)
+                if get_activation().is_relu2:
+                    torch.ops._C.relu_squared(s, s)
+                else:
+                    apply_activation(s, s)
                 return torch.addmm(out, s, self.shared_experts.down_proj.weight.t())
             return out + self.shared_experts(hidden_states)
         return self.experts(hidden_states=hidden_states, router_logits=router_logits)
@@ -634,10 +705,13 @@ def _geodesic_norm_kernel(
 
     scale = tl.load(scale_ptr).to(tl.float32)
     bias = tl.load(bias_ptr).to(tl.float32)
-    theta = tl.minimum(safe_tangent / safe_R, clamp_val)
+    # clamp_val < 0: Olala 1.1 soft clamp of the first angle, c * tanh(t / c) with c = -clamp_val
+    c = tl.abs(clamp_val).to(tl.float32)
+    r0 = safe_tangent / safe_R
+    theta = tl.where(clamp_val < 0, c * tldevice.tanh(r0 / c), tl.minimum(r0, c))
     # Inductor passes the Python-float args as fp64; keep the row update fp32
     # (fp64 is ~4x slower here, far more on GPUs with little fp64 throughput).
-    theta = tl.minimum((theta * scale + bias) * inv_depth, clamp_val).to(tl.float32)
+    theta = tl.minimum((theta * scale + bias) * inv_depth, c).to(tl.float32)
 
     out = x * tl.cos(theta) + (g - coeff * x) * (safe_R * tl.sin(theta) / safe_tangent)
     tl.store(
@@ -712,9 +786,12 @@ class OlalaGeodesicNorm(nn.Module):
     ``prosres_scalar`` buffer.
     """
 
-    def __init__(self, layer_idx: int):
+    def __init__(self, layer_idx: int, soft_clamp: bool = False):
         super().__init__()
         self.layer_idx = layer_idx
+        # Olala 1.1 (actfix geodesic_soft_clamp_layers, mixer update only): theta0 = c * tanh(t / c) instead of
+        # min(t, c). The kernel takes it as a negative clamp.
+        self.soft_clamp = soft_clamp
         # 1-D ([1]) rather than 0-dim: matches the FSDP-compatible modeling
         # code (FSDP rejects 0-dim params), so RL weight syncs can copy the
         # trainer's [1]-shaped tensors in place (a 0-dim param cannot receive
@@ -726,6 +803,7 @@ class OlalaGeodesicNorm(nn.Module):
         self.bias = nn.Parameter(torch.tensor([0.0]))
         self.register_buffer("prosres_scalar", torch.tensor(1.0))
         self.clamp = torch.pi / 4.0
+        self._clamp_arg = -self.clamp if soft_clamp else self.clamp
 
     def forward(
         self, x: torch.Tensor, g: torch.Tensor, out: torch.Tensor | None = None
@@ -737,10 +815,10 @@ class OlalaGeodesicNorm(nn.Module):
             # an opaque op inside the compiled graph (see olala_geodesic_norm)
             if _GEODESIC_INLINE:
                 return _olala_geodesic_norm(
-                    x, g, self.scale, self.bias, 1.0 / (self.layer_idx + 1), self.clamp
+                    x, g, self.scale, self.bias, 1.0 / (self.layer_idx + 1), self._clamp_arg
                 )
             return torch.ops.vllm.olala_geodesic_norm(
-                x, g, self.scale, self.bias, 1.0 / (self.layer_idx + 1), self.clamp
+                x, g, self.scale, self.bias, 1.0 / (self.layer_idx + 1), self._clamp_arg
             )
         # into the caller's buffer: called from inside the opaque MoE op (eager)
         D = x.shape[-1]
@@ -751,7 +829,7 @@ class OlalaGeodesicNorm(nn.Module):
             self.scale,
             self.bias,
             1.0 / (self.layer_idx + 1),
-            self.clamp,
+            self._clamp_arg,
             D,
             x.stride(-2) if x.dim() > 1 else 0,
             g.stride(-2) if g.dim() > 1 else 0,
@@ -771,7 +849,11 @@ class OlalaGeodesicNorm(nn.Module):
         )
         unit_tangent = gradient / safe_tangent_norm
         safe_R = torch.norm(x, p=2, dim=-1, keepdim=True).clamp_min(1e-6)
-        theta = (safe_tangent_norm / safe_R).clamp_max(self.clamp)
+        r0 = safe_tangent_norm / safe_R
+        if self.soft_clamp:
+            theta = self.clamp * torch.tanh(r0 / self.clamp)
+        else:
+            theta = r0.clamp_max(self.clamp)
         theta = ((theta * self.scale + self.bias) / (self.layer_idx + 1)).clamp_max(
             self.clamp
         )
@@ -877,7 +959,8 @@ class OlalaMonoBlock(nn.Module):
         if self.is_geodesic:
             self.input_norm: nn.Module = nn.Identity()
             self.postmixer_norm: nn.Module = nn.Identity()
-            self.geodesic_mixer = OlalaGeodesicNorm(layer_idx)
+            soft = layer_idx in (getattr(config, "geodesic_soft_clamp_layers", None) or [])
+            self.geodesic_mixer = OlalaGeodesicNorm(layer_idx, soft_clamp=soft)
             self.geodesic_mlp = OlalaGeodesicNorm(layer_idx)
         else:
             self.input_norm = OlalaNorm(config.hidden_size, eps=eps, zero_centered=zc)
@@ -885,8 +968,12 @@ class OlalaMonoBlock(nn.Module):
                 config.hidden_size, eps=eps, zero_centered=zc
             )
 
-        if config.moe:
-            self.mlp: nn.Module = OlalaLatentMoE(
+        if config.moe and layer_idx in (getattr(config, "actfix_dense_layers", None) or []):
+            self.mlp: nn.Module = OlalaDenseMoE(
+                config, prefix=f"{prefix}.mlp", quant_config=quant_config
+            )
+        elif config.moe:
+            self.mlp = OlalaLatentMoE(
                 config,
                 vllm_config.parallel_config,
                 prefix=f"{prefix}.mlp",
@@ -1199,6 +1286,10 @@ class OlalaForCausalLM(
         self.model_config = vllm_config.model_config
         self.scheduler_config = vllm_config.scheduler_config
         self.quant_config = vllm_config.quant_config
+        # MLP / expert activation of this checkpoint (relu^2, or PowLU for Olala 1.1), read by every Olala kernel
+        act = set_activation(config)
+        if not act.is_relu2:
+            logger.info("Olala: PowLU activation (m=%s, c=%s, positive_only=%s)", act.m, act.c, act.positive_only)
 
         self.model = OlalaModel(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
@@ -1354,7 +1445,11 @@ class OlalaForCausalLM(
             "up_proj.weight": "fc2_latent_proj.weight",
             "shared_experts.fc_1.weight": "shared_experts.up_proj.weight",
             "shared_experts.fc_2.weight": "shared_experts.down_proj.weight",
+            # Olala 1.1 dense MoE layers (actfix_dense_layers)
+            "dense_extra.fc_1.weight": "dense_extra.up_proj.weight",
+            "dense_extra.fc_2.weight": "dense_extra.down_proj.weight",
         }
+        ssmax_1p = bool(getattr(self.config, "ssmax_1p", False))
 
         for name, loaded_weight in weights:
             handled = False
@@ -1443,6 +1538,10 @@ class OlalaForCausalLM(
             if handled:
                 continue
 
+            if ssmax_1p and name.endswith(".mixer.softmax_scaler"):
+                # Olala 1.1: the scalable-softmax gain is softmax_scaler + 1 (folded once, at load)
+                loaded_weight = loaded_weight.float() + 1.0
+
             if name in params_dict:
                 param = params_dict[name]
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
@@ -1459,7 +1558,7 @@ class OlalaForCausalLM(
 
         self._maybe_prenormalize_embeddings()
         for module in self.modules():
-            if isinstance(module, (OlalaMamba3Mixer, OlalaDiffTPAAttention, OlalaLatentMoE)):
+            if isinstance(module, (OlalaMamba3Mixer, OlalaDiffTPAAttention, OlalaLatentMoE, OlalaDenseMoE)):
                 module.refresh_weight_caches()
         return loaded
 

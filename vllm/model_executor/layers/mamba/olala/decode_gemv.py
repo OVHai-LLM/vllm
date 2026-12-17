@@ -259,3 +259,22 @@ def cat_rows_shared(params: list[torch.nn.Parameter], pad_to: int = 1) -> torch.
             p.data = w[off : off + n]
             off += n
     return w
+
+
+def cat_cols_shared(params: list[torch.nn.Parameter], pad_to: int = 1) -> torch.Tensor:
+    """Column-concatenate ``params`` ([N, K_i] each) into one [N, sum K_i (padded)] weight and rebind each one to
+    its column slice (a strided view: no extra memory, in-place reloads land in the shared storage). Zero
+    columns pad the width to a multiple of ``pad_to``; see :func:`cat_rows_shared`."""
+    with torch.no_grad():
+        k = sum(p.shape[1] for p in params)
+        k_pad = -(-k // pad_to) * pad_to
+        ref = params[0].data
+        w = torch.zeros(ref.shape[0], k_pad, dtype=ref.dtype, device=ref.device)
+        off = 0
+        for p in params:
+            n = p.shape[1]
+            w[:, off : off + n].copy_(p.data)
+            p.data = w[:, off : off + n]
+            off += n
+    return w
+

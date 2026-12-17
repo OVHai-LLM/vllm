@@ -387,7 +387,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         if (
             _MOE_CUDA
             and num_tokens >= _MOE_CUDA_MIN_TOKENS
-            and activation == MoEActivation.RELU2_NO_MUL
+            and activation in (MoEActivation.RELU2_NO_MUL, MoEActivation.POWLU_NO_MUL)
             and self._lora_context is None
             and not hooked
             and expert_map is None  # single-rank only (no EP slot skipping)
@@ -404,10 +404,17 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             sorted_ids, block_experts, n_padded = moe_align_block_size(
                 topk_ids, 32, global_num_experts, expert_map
             )
+            from vllm.model_executor.layers.fused_moe.olala_act import get_activation
+
+            act = get_activation()
+            if activation == MoEActivation.RELU2_NO_MUL:
+                act_args = (0, 0.0, 1.0, False)
+            else:
+                act_args = (act.kind, act.m, act.c, act.positive_only)
             _moe_cuda_ext(hidden_states.device).moe_relu2_int8(
                 hidden_states, w1, self.w1_scale, w2, self.w2_scale,
                 topk_weights.contiguous(), sorted_ids, block_experts, n_padded,
-                intermediate_cache3, top_k_num, True,
+                intermediate_cache3, top_k_num, True, *act_args,
             )
             self.moe_sum(intermediate_cache3, output)
             return
@@ -492,9 +499,15 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         # intermediate_cache2 (LoRA adds its w13 delta before the activation).
         fuse_relu2 = (
             _FUSE_RELU2
-            and activation == MoEActivation.RELU2_NO_MUL
+            and activation in (MoEActivation.RELU2_NO_MUL, MoEActivation.POWLU_NO_MUL)
             and lora_context is None
         )
+        fuse_act = None
+        if fuse_relu2 and activation == MoEActivation.POWLU_NO_MUL:
+            # Olala 1.1 PowLU in the same epilogue (process-wide spec, olala/activation.py)
+            from vllm.model_executor.layers.fused_moe.olala_act import act_constexprs
+
+            fuse_act = act_constexprs()
 
         def _base_w13_fn():
             invoke_fused_moe_triton_kernel(
@@ -521,6 +534,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 block_shape=self.block_shape,
                 B_bias=self.w1_bias,
                 fuse_relu2=fuse_relu2,
+                fuse_act=fuse_act,
             )
 
         if lora_context is not None and lora_context.aux_stream is not None:
@@ -765,6 +779,7 @@ class TritonWNA16Experts(TritonExperts):
             MoEActivation.GELU_NO_MUL,
             MoEActivation.GELU_TANH_NO_MUL,
             MoEActivation.RELU2_NO_MUL,
+            MoEActivation.POWLU_NO_MUL,
         ]
 
     @staticmethod

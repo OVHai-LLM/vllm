@@ -15,6 +15,28 @@
 #include <tuple>
 
 namespace {
+
+// Olala MLP / expert activation (fused_moe/olala_act.py, same rounding points): relu^2 (Olala 1.0, kind 0) or
+// PowLU_m(c x) / c^2 (Olala 1.1, kind 1) = 2^(e log2 u) / (1 + 2^(-u log2 e)), u = c x, e = 1 + m / (sqrt(u) + 1).
+struct OlalaAct { int kind; float m, c, inv_c2; int pos; };
+
+__device__ __forceinline__ float olala_act(float x, const OlalaAct& a) {
+  if (a.kind == 0) {
+    x = fmaxf(x, 0.f);
+    return x * x;
+  }
+  const float u = __bfloat162float(__float2bfloat16(__bfloat162float(__float2bfloat16(x)) * a.c));
+  const float up = fmaxf(u, 1e-12f);
+  const float e = 1.f + __fdividef(a.m, sqrtf(up) + 1.f);
+  float num = exp2f(e * __log2f(up));
+  num = u > 0.f ? num : (a.pos ? 0.f : u * u);
+  const float y = __fdividef(num, 1.f + exp2f(-1.4426950408889634f * u));
+  return __bfloat162float(__float2bfloat16(y)) * a.inv_c2;
+}
+
+static OlalaAct make_act(int64_t kind, double m, double c, bool pos) {
+  return OlalaAct{(int)kind, (float)m, (float)c, (float)(1.0 / (c * c)), pos ? 1 : 0};
+}
 constexpr int BM = 32;
 
 template <int KIN, int NMID, int WARPS>
@@ -83,7 +105,7 @@ __device__ __forceinline__ void expert_block(__nv_bfloat16* xs, __nv_bfloat16* h
                                              const int8_t* __restrict__ w1, const float* __restrict__ s1,
                                              const int8_t* __restrict__ w2, const float* __restrict__ s2,
                                              const float* __restrict__ topk_w, __nv_bfloat16* __restrict__ out,
-                                             int top_k, int mul_w) {
+                                             int top_k, int mul_w, const OlalaAct& act) {
   using C = Cfg<KIN, NMID, WARPS>;
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, c = lane & 3;
   const int arow = (lane & 7) + 8 * ((lane >> 3) & 1), acol = 8 * (lane >> 4);
@@ -157,7 +179,7 @@ __device__ __forceinline__ void expert_block(__nv_bfloat16* xs, __nv_bfloat16* h
         for (int mi = 0; mi < MT; ++mi) mma(acc[t][mi], a[mi], b0, b1);
       }
     }
-    if (g1) {  // relu^2 tile -> H
+    if (g1) {  // activation tile (relu^2 or PowLU) -> H
       const float* s1e = s1 + (long)e * NMID;
 #pragma unroll
       for (int t = 0; t < 2; ++t) {
@@ -166,11 +188,11 @@ __device__ __forceinline__ void expert_block(__nv_bfloat16* xs, __nv_bfloat16* h
         const int ph = (h & ~63) + kperm(h & 63);
 #pragma unroll
         for (int mi = 0; mi < MT; ++mi) {
-          const float v0 = fmaxf(acc[t][mi][0] * sc.x, 0.f), v1 = fmaxf(acc[t][mi][1] * sc.y, 0.f);
-          const float v2 = fmaxf(acc[t][mi][2] * sc.x, 0.f), v3 = fmaxf(acc[t][mi][3] * sc.y, 0.f);
+          const float v0 = olala_act(acc[t][mi][0] * sc.x, act), v1 = olala_act(acc[t][mi][1] * sc.y, act);
+          const float v2 = olala_act(acc[t][mi][2] * sc.x, act), v3 = olala_act(acc[t][mi][3] * sc.y, act);
           const int r = 16 * mi + g;
-          *reinterpret_cast<unsigned*>(hs + r * C::LH + ph) = pack_bf16(v0 * v0, v1 * v1);
-          *reinterpret_cast<unsigned*>(hs + (r + 8) * C::LH + ph) = pack_bf16(v2 * v2, v3 * v3);
+          *reinterpret_cast<unsigned*>(hs + r * C::LH + ph) = pack_bf16(v0, v1);
+          *reinterpret_cast<unsigned*>(hs + (r + 8) * C::LH + ph) = pack_bf16(v2, v3);
         }
       }
     } else if (half == 1) {  // output tile
@@ -202,7 +224,7 @@ __global__ void __launch_bounds__(32 * WARPS, 1)
                           const float* __restrict__ s1, const int8_t* __restrict__ w2, const float* __restrict__ s2,
                           const float* __restrict__ topk_w, const int* __restrict__ sorted_ids,
                           const int* __restrict__ expert_ids, const int* __restrict__ ntpp,
-                          __nv_bfloat16* __restrict__ out, int num_pairs, int top_k, int mul_w) {
+                          __nv_bfloat16* __restrict__ out, int num_pairs, int top_k, int mul_w, OlalaAct act) {
   using C = Cfg<KIN, NMID, WARPS>;
   extern __shared__ __align__(16) unsigned char smem_raw[];
   __shared__ int spid[BM];
@@ -226,9 +248,9 @@ __global__ void __launch_bounds__(32 * WARPS, 1)
   __nv_bfloat16* xs = reinterpret_cast<__nv_bfloat16*>(smem_raw);
   __nv_bfloat16* hs = xs + BM * C::LX;
   if (nvalid > 16)
-    expert_block<KIN, NMID, WARPS, 2>(xs, hs, spid, nvalid, e, x, w1, s1, w2, s2, topk_w, out, top_k, mul_w);
+    expert_block<KIN, NMID, WARPS, 2>(xs, hs, spid, nvalid, e, x, w1, s1, w2, s2, topk_w, out, top_k, mul_w, act);
   else
-    expert_block<KIN, NMID, WARPS, 1>(xs, hs, spid, nvalid, e, x, w1, s1, w2, s2, topk_w, out, top_k, mul_w);
+    expert_block<KIN, NMID, WARPS, 1>(xs, hs, spid, nvalid, e, x, w1, s1, w2, s2, topk_w, out, top_k, mul_w, act);
 }
 }  // namespace
 
@@ -246,7 +268,8 @@ void launch(int grid, const Args& args) {
 
 void moe_relu2_int8(torch::Tensor x, torch::Tensor w1, torch::Tensor s1, torch::Tensor w2, torch::Tensor s2,
                     torch::Tensor topk_w, torch::Tensor sorted_ids, torch::Tensor expert_ids, torch::Tensor ntpp,
-                    torch::Tensor out, int64_t top_k, bool mul_w) {
+                    torch::Tensor out, int64_t top_k, bool mul_w, int64_t act_kind, double act_m, double act_c,
+                    bool act_pos) {
   constexpr int KIN = 384, NMID = 768;
   TORCH_CHECK(x.scalar_type() == at::kBFloat16 && x.is_contiguous() && x.size(-1) == KIN, "x: bf16 [T, 384]");
   TORCH_CHECK(w1.scalar_type() == at::kChar && w1.is_contiguous() && w1.size(1) == NMID && w1.size(2) == KIN);
@@ -266,7 +289,7 @@ void moe_relu2_int8(torch::Tensor x, torch::Tensor w1, torch::Tensor s1, torch::
       reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), w1.data_ptr<int8_t>(), s1.data_ptr<float>(),
       w2.data_ptr<int8_t>(), s2.data_ptr<float>(), topk_w.data_ptr<float>(), sorted_ids.data_ptr<int>(),
       expert_ids.data_ptr<int>(), ntpp.data_ptr<int>(), reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
-      (int)num_pairs, (int)top_k, mul_w ? 1 : 0);
+      (int)num_pairs, (int)top_k, mul_w ? 1 : 0, make_act(act_kind, act_m, act_c, act_pos));
   // 8 warps for decode-sized batches, 12 (more loads in flight per SM) from 512 tokens on (measured on A4500)
   if (num_pairs >= 512 * top_k)
     launch<KIN, NMID, 12>(grid, args);

@@ -20,7 +20,7 @@ import os
 
 import torch
 
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import tl, tldevice, triton
 
 GEO_LINEAR_MAX_TOKENS = 32
 GEO_FUSE = os.environ.get("OLALA_GEO_FUSE", "0") == "1"
@@ -77,8 +77,11 @@ def _geo_linear_kernel(
     safe_r = tl.maximum(tl.sqrt(xx), 1e-6)
     scale = tl.load(scale_ptr).to(tl.float32)
     bias = tl.load(bias_ptr).to(tl.float32)
-    theta = tl.minimum(safe_tangent / safe_r, clamp_val)
-    theta = tl.minimum((theta * scale + bias) * inv_depth, clamp_val).to(tl.float32)
+    # clamp_val < 0: Olala 1.1 soft clamp of the first angle, c * tanh(t / c) with c = -clamp_val
+    c = tl.abs(clamp_val).to(tl.float32)
+    r0 = safe_tangent / safe_r
+    theta = tl.where(clamp_val < 0, c * tldevice.tanh(r0 / c), tl.minimum(r0, c))
+    theta = tl.minimum((theta * scale + bias) * inv_depth, c).to(tl.float32)
     kf = safe_r * tl.sin(theta) / safe_tangent
     cos_t = tl.cos(theta)
     a = cos_t - coeff * kf
@@ -151,7 +154,7 @@ def geo_linear(
     y = torch.empty(M, N, dtype=out_dtype, device=x.device)
     _geo_linear_kernel[(grid,)](
         x, g, h_out, w, y, geo.scale, geo.bias,
-        1.0 / (geo.layer_idx + 1), geo.clamp,
+        1.0 / (geo.layer_idx + 1), geo._clamp_arg,
         M, N, K, x.stride(0), g.stride(0), h_out.stride(0), y.stride(0),
         BM=BM, BN=BN, BK=BK, KC=max(64, 4096 // BM),
         HB=triton.next_power_of_2(triton.cdiv(K, grid)),
