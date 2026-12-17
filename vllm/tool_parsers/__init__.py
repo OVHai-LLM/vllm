@@ -174,6 +174,10 @@ _TOOL_PARSERS_TO_REGISTER = {
         "olala_tool_parser",
         "OlalaToolParser",
     ),
+    "olala_v1_0": (
+        "olala_v1_0_tool_parser",
+        "OlalaToolParser",
+    ),
     "olmo3": (
         "olmo3_tool_parser",
         "Olmo3PythonicToolParser",

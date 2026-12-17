@@ -148,6 +148,10 @@ _REASONING_PARSERS_TO_REGISTER = {
         "olala_reasoning_parser",
         "OlalaParser",
     ),
+    "olala_v1_0": (
+        "olala_v1_0_reasoning_parser",
+        "OlalaParser",
+    ),
     "olmo3": (
         "olmo3_reasoning_parser",
         "Olmo3ReasoningParser",
