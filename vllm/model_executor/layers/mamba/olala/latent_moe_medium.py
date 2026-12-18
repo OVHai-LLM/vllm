@@ -514,8 +514,29 @@ def moe_grouped_gemm(a, w, out, tw, rows, cnt, scale, M, top_k, up: bool, cfg: d
         )
 
 
+_ROUTE_SMALL = os.environ.get("OLALA_MOE_ROUTE_SMALL", "1") != "0"
+
+
+@functools.lru_cache(maxsize=1)
+def _sm80_plus() -> bool:
+    return torch.cuda.get_device_capability()[0] >= 8
+
+
+@functools.lru_cache(maxsize=1)
+def _route_ext():
+    from vllm.model_executor.layers.mamba.olala.jit import load_extension
+
+    major, minor = torch.cuda.get_device_capability()
+    sm = f"{major}{minor}"
+    return load_extension(f"olala_moe_route_sm{sm}", "moe_route_sm80.cu",
+                          ["-O3", "-std=c++20", f"-gencode=arch=compute_{sm},code=sm_{sm}"])
+
+
 def moe_route_compact(router_logits, e_score_bias, top_k: int):
-    """Routing (ids, renormalized weights) and the per-expert entry lists (rows, cnt)."""
+    """Routing (ids, renormalized weights) and the per-expert entry lists (rows, cnt). Up to 16 tokens (256 experts,
+    top k in {1, 2, 4, 6, 8}, sm_80+): one fused CUDA launch (csrc/moe_route_sm80.cu) instead of the two Triton
+    kernels (A4500, CUDA-graphed: 1 / 8 / 16 tokens 6.6 / 6.9 / 6.9 -> 4.3 / 4.9 / 5.8 us per MoE layer);
+    OLALA_MOE_ROUTE_SMALL=0 keeps them."""
     M, E = router_logits.shape
     dev = router_logits.device
     MK = M * top_k
@@ -523,6 +544,13 @@ def moe_route_compact(router_logits, e_score_bias, top_k: int):
     tw = torch.empty(MK, dtype=torch.float32, device=dev)
     rows = torch.empty(E, M, dtype=torch.int32, device=dev)
     cnt = torch.empty(E, dtype=torch.int32, device=dev)
+    if (
+        _ROUTE_SMALL and M <= 16 and E == 256 and top_k in (1, 2, 4, 6, 8)
+        and router_logits.dtype == torch.float32 and router_logits.stride(1) == 1
+        and e_score_bias.dtype == torch.float32 and _sm80_plus()
+    ):
+        _route_ext().route_compact_small(router_logits, e_score_bias.contiguous(), top_k, ids, tw, rows, cnt)
+        return ids, tw, rows, cnt
     RB = 8
     _route_topk_kernel[(triton.cdiv(M, RB),)](
         router_logits, e_score_bias, ids, tw, M, router_logits.stride(0),
