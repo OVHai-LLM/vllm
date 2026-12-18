@@ -1260,6 +1260,109 @@ class OlalaMamba3Mixer(PluggableLayer, MambaBase):
         Always uses the fused rotary (correct at any batch size) so the angle
         pool follows the same column protocol.
         """
+        if os.environ.get("OLALA_SPEC_LEGACY") == "1":
+            return self._decode_spec_legacy(u, out, spec, pools)
+        angle_pool, ssm_pool, k_pool, v_pool = pools
+        H, D = self.nheads_local, self.headdim
+        R, S = self.mimo_dim, self.d_state
+        if not (self.ngroups == 1 and _is_pow2(D) and _is_pow2(S)):
+            raise NotImplementedError(
+                "Olala spec decode requires ngroups == 1 and power-of-two "
+                "headdim/d_state (the fused preamble shapes)."
+            )
+        assert self.headdim <= _STEP_TILE_D
+        ndt = u.shape[0]
+
+        # Preamble over every decode token at once (same kernels as _decode).
+        zxdt, bc = self._decode_in_proj(u)
+        x, z, _A, DT, trap, bn_cn = self._decode_preamble(zxdt, bc, ndt, H, D, R, S)
+        angle = bc[..., 2 * R * S :]
+        bias_q, bias_k, xpj, zpj, outpj = self._decode_const_weights()
+
+        qsl = spec.query_start_loc_d
+        starts = qsl[:-1].long()
+        qlens = torch.diff(qsl)
+        cols = spec.state_cols.to(torch.int32)
+        in0 = spec.initial_slots().to(torch.int32)
+        dummy = torch.full_like(starts, ndt)
+        # Extra dummy row absorbs inactive lanes' outputs.
+        y_pad = torch.zeros(ndt + 1, H, D, dtype=u.dtype, device=u.device)
+
+        # Gather every position's inputs once ([T, B] row-major, so each position's slice is
+        # contiguous) instead of ~12 small index/where kernels per position: the verify chain
+        # then launches only the step kernel per position (spec-decode step time is dominated
+        # by these launches, eager or graph-replayed).
+        T, B = spec.max_qlen, starts.shape[0]
+        t_idx = torch.arange(T, device=u.device, dtype=starts.dtype).unsqueeze(1)  # (T, 1)
+        active = qlens.unsqueeze(0) > t_idx  # (T, B)
+        rows = torch.where(active, starts.unsqueeze(0) + t_idx, starts.unsqueeze(0)).reshape(-1)
+        src = torch.cat([in0.unsqueeze(0), cols[:, : T - 1].t()], 0) if T > 1 else in0.unsqueeze(0)
+        in_all = torch.where(active, src, -1).to(torch.int32).contiguous()
+        out_all = torch.where(active, cols[:, :T].t(), -1).to(torch.int32).contiguous()
+        bpre = bn_cn.index_select(0, rows)
+        b_all = bpre[:, 0].unsqueeze(2).expand(-1, -1, H, -1).to(torch.bfloat16)
+        c_all = bpre[:, 1].unsqueeze(2).expand(-1, -1, H, -1).to(torch.bfloat16)
+        b_all, c_all = b_all.view(T, B, *b_all.shape[1:]), c_all.view(T, B, *c_all.shape[1:])
+
+        def g(a):
+            a = a.index_select(0, rows)
+            return a.view(T, B, *a.shape[1:])
+
+        A_all, x_all, dt_all, trap_all, z_all, ang_all = g(_A), g(x), g(DT), g(trap), g(z), g(angle)
+        y_all = torch.empty(T, B, H, D, dtype=u.dtype, device=u.device)
+        for t in range(T):
+            _mamba3_step_fn(
+                ssm_pool,
+                k_pool,
+                v_pool,
+                A_all[t],
+                b_all[t],
+                c_all[t],
+                self.D,
+                x_all[t],
+                dt_all[t],
+                trap_all[t],
+                xpj,
+                outpj,
+                None,
+                y_all[t],
+                z=z_all[t],
+                zproj=zpj,
+                state_batch_indices=in_all[t],
+                state_batch_indices_out=out_all[t],
+                update_kv_state=True,
+                tile_D=_STEP_TILE_D,
+                num_warps=_STEP_NUM_WARPS,
+                rotary_dim=2 * self.num_rope_angles,
+                rotary_bias_q=bias_q,
+                rotary_bias_k=bias_k,
+                rotary_angle_proj=ang_all[t].unsqueeze(-2).expand(-1, H, -1),
+                rotary_angle_state=angle_pool,
+            )
+        dst = torch.where(active, starts.unsqueeze(0) + t_idx, dummy.unsqueeze(0)).reshape(-1)
+        y_pad.index_copy_(0, dst, y_all.view(T * B, H, D))
+
+        y = y_pad[:ndt].reshape(ndt, H * D)
+        if self._postgate_norm:
+            y = self.output_norm(y)
+        out.copy_(y.to(out.dtype))
+
+    def _decode_spec_legacy(
+        self,
+        u: torch.Tensor,  # (ndt, D) — all decode tokens, ragged per request
+        out: torch.Tensor,  # (ndt, d_inner_local)
+        spec,  # OlalaSpecMetadata
+        pools: tuple[torch.Tensor, ...],
+    ) -> None:
+        """Speculative verify: chain the dual-slot step kernel over positions.
+
+        Position t of each request reads the state written by position t-1
+        (column t-1; for t = 0 the column selected by last step's acceptance)
+        and writes column t. Inactive lanes (requests with fewer tokens) get
+        slot -1: the kernel zeroes their output and suppresses every write.
+        Always uses the fused rotary (correct at any batch size) so the angle
+        pool follows the same column protocol.
+        """
         angle_pool, ssm_pool, k_pool, v_pool = pools
         H, D = self.nheads_local, self.headdim
         R, S = self.mimo_dim, self.d_state

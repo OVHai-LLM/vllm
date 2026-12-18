@@ -108,9 +108,11 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import (
+    EagleModelMixin,
     HasInnerState,
     IsHybrid,
     MixtureOfExperts,
+    SupportsEagle3,
     SupportsLoRA,
     SupportsPP,
 )
@@ -1106,7 +1108,7 @@ class OlalaMonoBlock(nn.Module):
         "inputs_embeds": 0,
     }
 )
-class OlalaModel(nn.Module):
+class OlalaModel(nn.Module, EagleModelMixin):
     """Token embedding, a stack of :class:`OlalaMonoBlock`, optional norm."""
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
@@ -1182,8 +1184,25 @@ class OlalaModel(nn.Module):
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
 
+        # Aux hidden states for EAGLE-3 / DFlash drafters (and extract_hidden_states):
+        # entry ``i`` is the residual stream at the input of layer ``i`` (``i == num_layers``:
+        # output of the last layer, before the final norm). Under geo_fuse the previous
+        # block's MLP geodesic update is still pending at a layer boundary: it is
+        # materialized into a separate tensor for the capture only, the fused path is
+        # left unchanged.
+        aux_layers = self.aux_hidden_state_layers
+        aux_hidden_states: list[torch.Tensor] = []
+
+        def capture(idx: int, h: torch.Tensor, pend) -> None:
+            if idx in aux_layers:
+                aux_hidden_states.append(h if pend is None else pend[1](h, pend[0]))
+
         pending = None
-        for layer in islice(self.layers, self.start_layer, self.end_layer):
+        for idx, layer in enumerate(
+            islice(self.layers, self.start_layer, self.end_layer), start=self.start_layer
+        ):
+            if aux_layers:
+                capture(idx, hidden_states, pending)
             if layer.geo_fuse:
                 hidden_states, pending = layer(
                     positions=positions, hidden_states=hidden_states, pending=pending
@@ -1195,10 +1214,16 @@ class OlalaModel(nn.Module):
                 hidden_states = layer(positions=positions, hidden_states=hidden_states)
         if pending is not None:
             hidden_states = pending[1](hidden_states, pending[0])
+        if aux_layers:
+            capture(self.end_layer, hidden_states, None)
 
         if not get_pp_group().is_last_rank:
+            assert not aux_layers, "Olala aux hidden states are not supported with PP > 1"
             return IntermediateTensors({"hidden_states": hidden_states})
-        return self.final_norm(hidden_states)
+        hidden_states = self.final_norm(hidden_states)
+        if aux_hidden_states:
+            return hidden_states, aux_hidden_states
+        return hidden_states
 
 
 def moe_layer_indices(config) -> list[int]:
@@ -1219,6 +1244,7 @@ class OlalaForCausalLM(
     MixtureOfExperts,
     SupportsPP,
     SupportsLoRA,
+    SupportsEagle3,
 ):
     """Olala causal LM with paged KV and paged recurrent state."""
 
