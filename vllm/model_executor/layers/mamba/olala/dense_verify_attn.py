@@ -16,7 +16,7 @@ from functools import lru_cache
 import torch
 
 _ENABLED = os.environ.get("OLALA_DENSE_VERIFY_ATTN", "1") != "0"
-_NST = int(os.environ.get("OLALA_DENSE_VERIFY_NST", "3"))
+_NST = int(os.environ.get("OLALA_DENSE_VERIFY_NST", "2"))   # 2 stages: 3 CTAs per SM (A4500: 0-5 % faster than 3)
 # keys per split below which a multi-wave grid gives a request fewer splits (512 keys = 16 tiles of 32)
 _MIN_SPLIT_KEYS = int(os.environ.get("OLALA_DENSE_VERIFY_MIN_SPLIT_KEYS", "512"))
 
