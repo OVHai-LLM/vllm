@@ -1,26 +1,35 @@
 // Olala Mamba-3 MIMO speculative verify with ReplaySSM (replay_spec.py has the math and the state layout; this is
 // its tensor-core implementation for sm_80+, built JIT for the running arch by replay_spec._load_cuda).
 //
-// One CTA per (head, request), heads fastest so the heads of a request share its B / C / x rows in L2. 8 warps:
-// warp w owns state rows [16 (w & 3), +16) and, in the column phases, half (w >> 2) of the columns.
+// One CTA per (head, request), heads fastest so the heads of a request share its rows in L2. 8 warps: warp w owns
+// state rows [16 (w & 3), +16) and, in the column phases, half (w >> 2) of the columns.
 //   1. commit last step's accepted records (counts + rotary phase), on the GPU
-//   2. flush when h + q > L: S_c <- e^{L_h} S_c + sum_{k<=h} w_k X_k (x) B'_k (fp32 accumulators, operands split
+//   2. the committed window: B (before bias / rotation, shared by the heads) and the head's phase of each record,
+//      rotated here; the token before the window (k = 0) keeps its rotated B' in kp
+//   3. flush when h + q > L: S_c <- e^{L_h} S_c + sum_{k<=h} w_k X_k (x) B'_k (fp32 accumulators, operands split
 //      hi + lo bf16), token h becomes the token before the window
-//   3. the q verify tokens: phases, B' = rot(B + bias_k), C' = rot(C + bias_q) (bf16), (A dt, gamma, beta), ring append
-//   4. G[(k, r), (s, r2)] = B'_k[r] . C'_s[r2] on tensor cores, stored with the window weight w(k, s) folded in
-//   5. o[p, (s, r2)] = e^{L_c(s)} sum_n S[p][n] C'_s[r2][n] + sum_(k, r) x_k[p] xproj[r][p] (w G)[(k, r), (s, r2)],
+//   4. the q verify tokens: phases, B' = rot(B + bias_k), C' = rot(C + bias_q) (bf16), (A dt, gamma, beta), ring append
+//      (B shared: written by the head-0 CTA; the ring holds max(L, T) + T records, so a step's reads and writes of
+//      it never overlap)
+//   5. G[(k, r), (s, r2)] = B'_k[r] . C'_s[r2] on tensor cores, stored with the window weight w(k, s) folded in
+//   6. o[p, (s, r2)] = e^{L_c(s)} sum_n S[p][n] C'_s[r2][n] + sum_(k, r) x_k[p] xproj[r][p] (w G)[(k, r), (s, r2)],
 //      then the D skip, the z gate and the MIMO out-projection, per (token, row)
-// The anchor stays fp32 (written only by a flush); every product of an fp32 operand is split in two bf16 terms.
+// Checkpoint formats (MODE): 0 = fp32 anchor; 1 = Q16 anchor (int16 offset-binary mantissas, one fp32 scale per half
+// row of 64, as OLALA_SSM_Q16) + an fp8 e4m3 read copy with one scale per row. MODE 1 reads the fp8 copy on the steps
+// without a flush (it never feeds the recurrence: the flush accumulates from the Q16 anchor in fp32 and rewrites both
+// copies), the Q16 anchor on flush steps. The checkpoint operand of step 6 is fetched at kernel start.
 #include <torch/extension.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cstdint>
 #include <algorithm>
 
 namespace {
 constexpr int D = 64, S = 128, R = 4, NA = 32, HALF = S / 2, THREADS = 256;
 constexpr int LDB = S + 8;   // bf16 operand rows: conflict-free ldmatrix
-constexpr float PI = 3.14159265358979323846f, TWO_PI = 6.283185307179586f;
+constexpr float PI = 3.14159265358979323846f, TWO_PI = 6.283185307179586f, FP8_MAX = 448.f;
 
 __device__ __forceinline__ float bf2f(__nv_bfloat16 v) { return __bfloat162float(v); }
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned)__cvta_generic_to_shared(p); }
@@ -40,17 +49,34 @@ __device__ __forceinline__ void mma_bf16(float* c, const uint32_t* a, const uint
   asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
+__device__ __forceinline__ void mma_f16(float* c, const uint32_t* a, const uint32_t* b) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
 __device__ __forceinline__ uint32_t pack_bf16(float lo, float hi) { __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi); return *reinterpret_cast<uint32_t*>(&v); }
-// (u0, u1) ~= hi + lo, two bf16x2 terms (~16 mantissa bits)
 __device__ __forceinline__ void split2(float u0, float u1, uint32_t& hi, uint32_t& lo) {
   hi = pack_bf16(u0, u1);
   lo = pack_bf16(u0 - __uint_as_float(hi << 16), u1 - __uint_as_float(hi & 0xffff0000u));
 }
+__device__ __forceinline__ uint32_t bf16x2_to_f16x2(uint32_t v) {
+  const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v));
+  __half2 h = __floats2half2_rn(f.x, f.y); return *reinterpret_cast<uint32_t*>(&h);
+}
+// two e4m3 bytes (low byte = first value) -> f16x2 holding value / 256, exactly (subnormals included): the e4m3 bits
+// placed under the f16 sign / exponent / mantissa fields; the caller folds the 2^8 into the row scale
+__device__ __forceinline__ uint32_t e4m3x2_to_f16x2_div256(uint32_t v16) {
+  const uint32_t e = (v16 & 0xffu) | ((v16 & 0xff00u) << 8);
+  return ((e & 0x00800080u) << 8) | ((e & 0x007f007fu) << 7);
+}
+// Q16 offset-binary pair -> two floats (times the half-row scale)
+__device__ __forceinline__ float2 q16x2(uint32_t u, float sc) {
+  return make_float2((float)((int)(u & 0xffffu) - 32768) * sc, (float)((int)(u >> 16) - 32768) * sc);
+}
 
 struct VArgs {
-  float* angle; float* anchor; __nv_bfloat16* kp; __nv_bfloat16* vp; __nv_bfloat16* xr; __nv_bfloat16* br;
-  float* scr; int* cnt; float* angr;
-  long long ang_sst, anc_sst, kp_sst, vp_sst, xr_sst, br_sst, scr_sst, cnt_sst, angr_sst;
+  float* angle; void* anchor; float* asc; uint8_t* rd; float* rds;
+  __nv_bfloat16* kp; __nv_bfloat16* vp; __nv_bfloat16* xr; __nv_bfloat16* bsh; float* scr; int* cnt; float* angr;
+  long long ang_sst, anc_sst, asc_sst, rd_sst, rds_sst, kp_sst, vp_sst, xr_sst, bsh_sst, scr_sst, cnt_sst, angr_sst;
   int P, H, L, LT, TQ, NWM, MWP, MQP;
   const float* A; const float* dt; const float* trap; const __nv_bfloat16* bc; long long bc_stride;
   const __nv_bfloat16* x; const __nv_bfloat16* z; const __nv_bfloat16* angp; long long angp_stride;
@@ -59,10 +85,10 @@ struct VArgs {
 };
 
 struct VLayout {
-  int bw, cq, g, x, z, lam, gam, bet, Lc, wf, wks, dec, th, cs, sn, angc, total, sg_ld;
+  int bw, cq, g, x, z, lam, gam, bet, Lc, wf, wks, dec, th, cs, sn, angc, rmax, total, sg_ld;
   __host__ __device__ VLayout(int NWM, int MWP, int MQP, int TQ) {
     int o = 0;
-    auto take = [&o](int bytes) { const int at = o; o += (bytes + 15) / 16 * 16; return at; };   // 16B-aligned sections
+    auto take = [&o](int bytes) { const int at = o; o += (bytes + 15) / 16 * 16; return at; };
     sg_ld = MQP + 4;
     bw = take(MWP * LDB * 2);
     cq = take(MQP * LDB * 2);
@@ -76,14 +102,43 @@ struct VLayout {
     wf = take((NWM + 2) * 4);
     wks = take(NWM * TQ * 4);
     dec = take(TQ * 4);
-    th = take(TQ * NA * 4);
-    cs = take(TQ * NA * 4);
-    sn = take(TQ * NA * 4);
+    th = take(NWM * NA * 4);    // phases of the window records (entry k >= 1)
+    cs = take(NWM * NA * 4);
+    sn = take(NWM * NA * 4);
     angc = take(NA * 4);
+    rmax = take(D * 2 * 4);     // flush: |max| per (row, half)
     total = (o + 127) / 128 * 128;
   }
 };
 
+// rotation task: row of 128 bf16 in smem (B or C, before bias), its bias row, the phase entry: in place, bf16-rounded
+__device__ __forceinline__ void rotate_chunk(__nv_bfloat16* row, const float* bias, const float* cs, const float* sn, int j0c) {
+  float bl[8], bh[8];
+  *reinterpret_cast<float4*>(bl) = __ldg(reinterpret_cast<const float4*>(bias + j0c));
+  *reinterpret_cast<float4*>(bl + 4) = __ldg(reinterpret_cast<const float4*>(bias + j0c + 4));
+  *reinterpret_cast<float4*>(bh) = __ldg(reinterpret_cast<const float4*>(bias + j0c + HALF));
+  *reinterpret_cast<float4*>(bh + 4) = __ldg(reinterpret_cast<const float4*>(bias + j0c + HALF + 4));
+  const uint4 ul = *reinterpret_cast<const uint4*>(row + j0c), uh = *reinterpret_cast<const uint4*>(row + j0c + HALF);
+  const __nv_bfloat16* el = reinterpret_cast<const __nv_bfloat16*>(&ul);
+  const __nv_bfloat16* eh = reinterpret_cast<const __nv_bfloat16*>(&uh);
+  float vl[8], vh[8];
+#pragma unroll
+  for (int k = 0; k < 8; ++k) { vl[k] = bf2f(el[k]) + bl[k]; vh[k] = bf2f(eh[k]) + bh[k]; }
+  if (j0c < NA) {
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const float c = cs[j0c + k], s = sn[j0c + k];
+      const float l2 = vl[k] * c - vh[k] * s, h2 = vl[k] * s + vh[k] * c; vl[k] = l2; vh[k] = h2;
+    }
+  }
+  uint4 pl, ph;
+  pl.x = pack_bf16(vl[0], vl[1]); pl.y = pack_bf16(vl[2], vl[3]); pl.z = pack_bf16(vl[4], vl[5]); pl.w = pack_bf16(vl[6], vl[7]);
+  ph.x = pack_bf16(vh[0], vh[1]); ph.y = pack_bf16(vh[2], vh[3]); ph.z = pack_bf16(vh[4], vh[5]); ph.w = pack_bf16(vh[6], vh[7]);
+  *reinterpret_cast<uint4*>(row + j0c) = pl;
+  *reinterpret_cast<uint4*>(row + j0c + HALF) = ph;
+}
+
+template <int MODE>
 __global__ void __launch_bounds__(THREADS, 1) replay_verify_kernel(const VArgs a) {
   extern __shared__ __align__(128) char smem[];
   const VLayout lo(a.NWM, a.MWP, a.MQP, a.TQ);
@@ -103,7 +158,8 @@ __global__ void __launch_bounds__(THREADS, 1) replay_verify_kernel(const VArgs a
   float* sCs = reinterpret_cast<float*>(smem + lo.cs);
   float* sSn = reinterpret_cast<float*>(smem + lo.sn);
   float* sAngC = reinterpret_cast<float*>(smem + lo.angc);
-  __shared__ int sInfo[8];   // slot, q0, q, hc, org, flush, acc
+  float* sRmax = reinterpret_cast<float*>(smem + lo.rmax);
+  __shared__ int sInfo[8];
   __shared__ float sDecayF;
 
   const int H = a.H, h = blockIdx.x, b = blockIdx.y, t = threadIdx.x, LT = a.LT, TQ = a.TQ;
@@ -125,7 +181,6 @@ __global__ void __launch_bounds__(THREADS, 1) replay_verify_kernel(const VArgs a
     }
     sInfo[0] = slot; sInfo[1] = q0; sInfo[2] = q; sInfo[3] = hc; sInfo[4] = org; sInfo[5] = fl; sInfo[6] = acc;
   }
-  // zero the operand tiles (padding rows must be finite: they meet zero weights)
   {
     const int nz = (lo.g - lo.bw) / 16;   // sBw + sCq
     for (int i = t; i < nz; i += THREADS) reinterpret_cast<uint4*>(smem + lo.bw)[i] = make_uint4(0, 0, 0, 0);
@@ -138,6 +193,38 @@ __global__ void __launch_bounds__(THREADS, 1) replay_verify_kernel(const VArgs a
   int hc = sInfo[3], org = sInfo[4];
   const bool flush = sInfo[5] != 0;
   const int acc = sInfo[6];
+  float* anch32 = reinterpret_cast<float*>(a.anchor) + (size_t)slot * a.anc_sst + (size_t)h * D * S;
+  const uint16_t* anch16 = reinterpret_cast<const uint16_t*>(a.anchor) + (size_t)slot * a.anc_sst + (size_t)h * D * S;
+  const float* asch = MODE == 1 ? a.asc + (size_t)slot * a.asc_sst + (size_t)h * D * 2 : nullptr;
+
+  // ---- checkpoint operand of step 6, fetched now when no flush rewrites it: fp32 anchor or fp8 copy fragments
+  float2 af32[MODE == 0 ? 8 : 1][4];
+  uint32_t af8[MODE == 1 ? 8 : 1][4];
+  float rsc0 = 0.f, rsc1 = 0.f;
+  if (!flush) {
+    if constexpr (MODE == 0) {
+#pragma unroll
+      for (int ks = 0; ks < 8; ++ks) {
+        const int c = ks * 16 + 2 * qd;
+        af32[ks][0] = __ldcg(reinterpret_cast<const float2*>(anch32 + (size_t)p0 * S + c));
+        af32[ks][1] = __ldcg(reinterpret_cast<const float2*>(anch32 + (size_t)p1 * S + c));
+        af32[ks][2] = __ldcg(reinterpret_cast<const float2*>(anch32 + (size_t)p0 * S + c + 8));
+        af32[ks][3] = __ldcg(reinterpret_cast<const float2*>(anch32 + (size_t)p1 * S + c + 8));
+      }
+    } else {
+      const uint8_t* rdh = a.rd + (size_t)slot * a.rd_sst + (size_t)h * D * S;
+#pragma unroll
+      for (int ks = 0; ks < 8; ++ks) {
+        const int c = ks * 16 + 2 * qd;
+        af8[ks][0] = __ldcg(reinterpret_cast<const unsigned short*>(rdh + (size_t)p0 * S + c));
+        af8[ks][1] = __ldcg(reinterpret_cast<const unsigned short*>(rdh + (size_t)p1 * S + c));
+        af8[ks][2] = __ldcg(reinterpret_cast<const unsigned short*>(rdh + (size_t)p0 * S + c + 8));
+        af8[ks][3] = __ldcg(reinterpret_cast<const unsigned short*>(rdh + (size_t)p1 * S + c + 8));
+      }
+      const float* rdsh = a.rds + (size_t)slot * a.rds_sst + (size_t)h * D;
+      rsc0 = __ldcg(rdsh + p0) * 256.f; rsc1 = __ldcg(rdsh + p1) * 256.f;
+    }
+  }
 
   // ---- 1. committed rotary phase
   if (t < NA) {
@@ -151,14 +238,16 @@ __global__ void __launch_bounds__(THREADS, 1) replay_verify_kernel(const VArgs a
     }
     sAngC[t] = th;
   }
-  const __nv_bfloat16* brh = a.br + (size_t)slot * a.br_sst + (size_t)h * LT * R * S;
+  const __nv_bfloat16* bshs = a.bsh + (size_t)slot * a.bsh_sst;
   const __nv_bfloat16* xrh = a.xr + (size_t)slot * a.xr_sst + (size_t)h * LT * D;
   const float* scrh = a.scr + (size_t)slot * a.scr_sst + (size_t)h * LT * 4;
-  // ---- committed window rows 0 .. hc: B' (k = 0: kp, else the ring), x, (A dt, gamma, beta)
+  const float* angrh = a.angr + (size_t)slot * a.angr_sst + (size_t)h * LT * NA;
+  // ---- 2. committed window rows 0 .. hc: B (k = 0: the rotated kp; else the shared ring, before bias / rotation),
+  // the head's phases, x, (A dt, gamma, beta)
   for (int i = t; i < (hc + 1) * R * (S / 8); i += THREADS) {
     const int row = i >> 4, c = (i & 15) * 8, k = row >> 2, r = row & 3;
     const __nv_bfloat16* src = k == 0 ? a.kp + (size_t)slot * a.kp_sst + ((size_t)r * H + h) * S + c
-                                      : brh + ((size_t)((org + k - 1) % LT) * R + r) * S + c;
+                                      : bshs + ((size_t)((org + k - 1) % LT) * R + r) * S + c;
     cp16(sBw + row * LDB + c, src);
   }
   for (int i = t; i < (hc + 1) * (D / 8); i += THREADS) {
@@ -167,13 +256,15 @@ __global__ void __launch_bounds__(THREADS, 1) replay_verify_kernel(const VArgs a
                                       : xrh + (size_t)((org + k - 1) % LT) * D + c;
     cp16(sX + k * D + c, src);
   }
+  for (int i = t; i < hc * (NA / 4); i += THREADS) {
+    const int k = 1 + (i >> 3), c = (i & 7) * 4;
+    cp16(sTh + k * NA + c, angrh + (size_t)((org + k - 1) % LT) * NA + c);
+  }
   cp_commit();
   for (int k = 1 + t; k <= hc; k += THREADS) {
     const float4 v = *reinterpret_cast<const float4*>(scrh + (size_t)((org + k - 1) % LT) * 4);
     sLam[k] = v.x; sGam[k] = v.y; sBet[k] = v.z;
   }
-  // this thread's projection constants: rows p0, p1; r pair 2 (qd & 1) + {0, 1} (k slots of the A operands and
-  // the output columns it holds); all r for nothing else
   float xq2[2][2], zq2[2][2], oq2[2][2];
 #pragma unroll
   for (int e = 0; e < 2; ++e) {
@@ -187,11 +278,21 @@ __global__ void __launch_bounds__(THREADS, 1) replay_verify_kernel(const VArgs a
     }
   }
   const float Dh = a.Dp[h];
-  float* anch = a.anchor + (size_t)slot * a.anc_sst + (size_t)h * D * S;
   cp_wait_all();
   __syncthreads();
+  for (int i = t; i < hc * NA; i += THREADS) {
+    const int k = 1 + i / NA, ai = i % NA;
+    float sv, cv; sincosf(sTh[k * NA + ai], &sv, &cv);
+    sSn[k * NA + ai] = sv; sCs[k * NA + ai] = cv;
+  }
+  __syncthreads();
+  for (int i = t; i < hc * R * (HALF / 8); i += THREADS) {
+    const int k = 1 + i / (R * (HALF / 8)), rem = i % (R * (HALF / 8)), r = rem >> 3, j0c = (rem & 7) * 8;
+    rotate_chunk(sBw + (k * R + r) * LDB, a.bias_k + ((size_t)r * H + h) * S, sCs + k * NA, sSn + k * NA, j0c);
+  }
+  __syncthreads();
 
-  // ---- 2. flush the committed records
+  // ---- 3. flush the committed records
   if (flush) {
     if (t == 0) {
       float Lh = 0.f;
@@ -208,11 +309,19 @@ __global__ void __launch_bounds__(THREADS, 1) replay_verify_kernel(const VArgs a
     const float decay = sDecayF;
     const int nrows = (hc + 1) * R, nks = (nrows + 15) / 16;
     float facc[8][4];
+    float hs0 = 0.f, hs1 = 0.f;
+    if constexpr (MODE == 1) { hs0 = asch[p0 * 2 + ch]; hs1 = asch[p1 * 2 + ch]; }
 #pragma unroll
     for (int jt = 0; jt < 8; ++jt) {
       const int col = ch * 64 + jt * 8 + 2 * qd;
-      const float2 v0 = __ldcg(reinterpret_cast<const float2*>(anch + (size_t)p0 * S + col));
-      const float2 v1 = __ldcg(reinterpret_cast<const float2*>(anch + (size_t)p1 * S + col));
+      float2 v0, v1;
+      if constexpr (MODE == 0) {
+        v0 = __ldcg(reinterpret_cast<const float2*>(anch32 + (size_t)p0 * S + col));
+        v1 = __ldcg(reinterpret_cast<const float2*>(anch32 + (size_t)p1 * S + col));
+      } else {
+        v0 = q16x2(__ldcg(reinterpret_cast<const unsigned int*>(anch16 + (size_t)p0 * S + col)), hs0);
+        v1 = q16x2(__ldcg(reinterpret_cast<const unsigned int*>(anch16 + (size_t)p1 * S + col)), hs1);
+      }
       facc[jt][0] = v0.x * decay; facc[jt][1] = v0.y * decay; facc[jt][2] = v1.x * decay; facc[jt][3] = v1.y * decay;
     }
     for (int ks = 0; ks < nks; ++ks) {
@@ -231,14 +340,58 @@ __global__ void __launch_bounds__(THREADS, 1) replay_verify_kernel(const VArgs a
         mma_bf16(facc[2 * jp + 1], ahi, bfr + 2); mma_bf16(facc[2 * jp + 1], alo, bfr + 2);
       }
     }
+    if constexpr (MODE == 0) {
 #pragma unroll
-    for (int jt = 0; jt < 8; ++jt) {
-      const int col = ch * 64 + jt * 8 + 2 * qd;
-      *reinterpret_cast<float2*>(anch + (size_t)p0 * S + col) = make_float2(facc[jt][0], facc[jt][1]);
-      *reinterpret_cast<float2*>(anch + (size_t)p1 * S + col) = make_float2(facc[jt][2], facc[jt][3]);
+      for (int jt = 0; jt < 8; ++jt) {
+        const int col = ch * 64 + jt * 8 + 2 * qd;
+        *reinterpret_cast<float2*>(anch32 + (size_t)p0 * S + col) = make_float2(facc[jt][0], facc[jt][1]);
+        *reinterpret_cast<float2*>(anch32 + (size_t)p1 * S + col) = make_float2(facc[jt][2], facc[jt][3]);
+      }
+    } else {
+      // Q16 anchor: one scale per half row = this warp's columns of the row (4 lanes)
+      float m0 = 0.f, m1 = 0.f;
+#pragma unroll
+      for (int jt = 0; jt < 8; ++jt) {
+        m0 = fmaxf(m0, fmaxf(fabsf(facc[jt][0]), fabsf(facc[jt][1])));
+        m1 = fmaxf(m1, fmaxf(fabsf(facc[jt][2]), fabsf(facc[jt][3])));
+      }
+      m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 1)); m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 2));
+      m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 1)); m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 2));
+      const float s0 = m0 > 0.f ? m0 / 32767.f : 1.f, s1 = m1 > 0.f ? m1 / 32767.f : 1.f;
+      const float i0 = 1.f / s0, i1 = 1.f / s1;
+      uint16_t* aw = reinterpret_cast<uint16_t*>(a.anchor) + (size_t)slot * a.anc_sst + (size_t)h * D * S;
+#pragma unroll
+      for (int jt = 0; jt < 8; ++jt) {
+        const int col = ch * 64 + jt * 8 + 2 * qd;
+        const int q00 = (int)fminf(fmaxf(rintf(facc[jt][0] * i0), -32767.f), 32767.f) + 32768;
+        const int q01 = (int)fminf(fmaxf(rintf(facc[jt][1] * i0), -32767.f), 32767.f) + 32768;
+        const int q10 = (int)fminf(fmaxf(rintf(facc[jt][2] * i1), -32767.f), 32767.f) + 32768;
+        const int q11 = (int)fminf(fmaxf(rintf(facc[jt][3] * i1), -32767.f), 32767.f) + 32768;
+        *reinterpret_cast<uint32_t*>(aw + (size_t)p0 * S + col) = (uint32_t)q00 | ((uint32_t)q01 << 16);
+        *reinterpret_cast<uint32_t*>(aw + (size_t)p1 * S + col) = (uint32_t)q10 | ((uint32_t)q11 << 16);
+      }
+      float* ascw = a.asc + (size_t)slot * a.asc_sst + (size_t)h * D * 2;
+      if (qd == 0) { ascw[p0 * 2 + ch] = s0; ascw[p1 * 2 + ch] = s1; sRmax[p0 * 2 + ch] = m0; sRmax[p1 * 2 + ch] = m1; }
+      __syncthreads();
+      // fp8 read copy: one scale per row (both halves)
+      const float r0 = fmaxf(sRmax[p0 * 2], sRmax[p0 * 2 + 1]), r1 = fmaxf(sRmax[p1 * 2], sRmax[p1 * 2 + 1]);
+      const float rs0 = r0 > 0.f ? r0 / FP8_MAX : 1.f, rs1 = r1 > 0.f ? r1 / FP8_MAX : 1.f;
+      const float ri0 = 1.f / rs0, ri1 = 1.f / rs1;
+      uint8_t* rdw = a.rd + (size_t)slot * a.rd_sst + (size_t)h * D * S;
+#pragma unroll
+      for (int jt = 0; jt < 8; ++jt) {
+        const int col = ch * 64 + jt * 8 + 2 * qd;
+        *reinterpret_cast<__nv_fp8x2_storage_t*>(rdw + (size_t)p0 * S + col) =
+            __nv_cvt_float2_to_fp8x2(make_float2(facc[jt][0] * ri0, facc[jt][1] * ri0), __NV_SATFINITE, __NV_E4M3);
+        *reinterpret_cast<__nv_fp8x2_storage_t*>(rdw + (size_t)p1 * S + col) =
+            __nv_cvt_float2_to_fp8x2(make_float2(facc[jt][2] * ri1, facc[jt][3] * ri1), __NV_SATFINITE, __NV_E4M3);
+      }
+      if (ch == 0 && qd == 0) {
+        float* rdsw = a.rds + (size_t)slot * a.rds_sst + (size_t)h * D;
+        rdsw[p0] = rs0; rdsw[p1] = rs1;
+      }
     }
     __syncthreads();   // every warp done with the committed rows
-    // token hc becomes the token before the window: global pools and window row 0
     for (int i = t; i < R * (S / 8) + D / 8; i += THREADS) {
       if (i < R * (S / 8)) {
         const int r = i >> 4, c = (i & 15) * 8;
@@ -253,7 +406,6 @@ __global__ void __launch_bounds__(THREADS, 1) replay_verify_kernel(const VArgs a
       }
     }
     __syncthreads();
-    // the old committed rows: back to zero (padding of the output window)
     for (int i = t; i < (a.MWP - R) * (S / 8); i += THREADS) {
       const int row = R + (i >> 4), c = (i & 15) * 8;
       *reinterpret_cast<uint4*>(sBw + row * LDB + c) = make_uint4(0, 0, 0, 0);
@@ -265,12 +417,12 @@ __global__ void __launch_bounds__(THREADS, 1) replay_verify_kernel(const VArgs a
     __syncthreads();
   }
 
-  // ---- 3. the verify tokens -> window entries hc + 1 .. hc + q
+  // ---- 4. the verify tokens -> window entries hc + 1 .. hc + q
   const int base = hc + 1, nw = hc + q + 1;
   for (int i = t; i < q * (2 * R * (S / 8) + 2 * (D / 8)); i += THREADS) {
     const int s = i / (2 * R * (S / 8) + 2 * (D / 8)), j = i % (2 * R * (S / 8) + 2 * (D / 8));
     const size_t n = (size_t)(q0 + s);
-    if (j < 2 * R * (S / 8)) {   // B (rows 0..3) and C (rows 4..7) of the token, before bias and rotation
+    if (j < 2 * R * (S / 8)) {
       const int row = j >> 4, c = (j & 15) * 8;
       const __nv_bfloat16* src = a.bc + n * a.bc_stride + row * S + c;
       if (row < R) cp16(sBw + ((base + s) * R + row) * LDB + c, src);
@@ -284,6 +436,14 @@ __global__ void __launch_bounds__(THREADS, 1) replay_verify_kernel(const VArgs a
     }
   }
   cp_commit();
+  if (h == 0) {   // the shared ring: B of the verify tokens, before bias / rotation (one copy for all heads)
+    __nv_bfloat16* bsw = a.bsh + (size_t)slot * a.bsh_sst;
+    for (int i = t; i < q * R * (S / 8); i += THREADS) {
+      const int s = i / (R * (S / 8)), j = i % (R * (S / 8)), r = j >> 4, c = (j & 15) * 8;
+      *reinterpret_cast<uint4*>(bsw + ((size_t)((org + hc + s) % LT) * R + r) * S + c) =
+          *reinterpret_cast<const uint4*>(a.bc + (size_t)(q0 + s) * a.bc_stride + r * S + c);
+    }
+  }
   if (t < q) {
     const size_t n = (size_t)(q0 + t);
     const float dts = a.dt[n * H + h], As = a.A[n * H + h], tr = a.trap[n * H + h];
@@ -297,70 +457,41 @@ __global__ void __launch_bounds__(THREADS, 1) replay_verify_kernel(const VArgs a
       const size_t n = (size_t)(q0 + s);
       th = th + tanhf(bf2f(a.angp[n * a.angp_stride + ai])) * a.dt[n * H + h] * PI;
       th -= TWO_PI * floorf(th / TWO_PI);
-      sTh[s * NA + ai] = th;
+      const int k = base + s;
+      sTh[k * NA + ai] = th;
       float sv, cv; sincosf(th, &sv, &cv);
-      sSn[s * NA + ai] = sv; sCs[s * NA + ai] = cv;
+      sSn[k * NA + ai] = sv; sCs[k * NA + ai] = cv;
     }
   }
   cp_wait_all();
   __syncthreads();
-  // bias + rotation in place, bf16-rounded: task (token, B|C, r, 8-column chunk of the low half)
   for (int i = t; i < q * 2 * R * (HALF / 8); i += THREADS) {
     const int s = i / (2 * R * (HALF / 8)), rem = i % (2 * R * (HALF / 8));
     const bool isC = rem >= R * (HALF / 8);
-    const int ii = isC ? rem - R * (HALF / 8) : rem, r = ii >> 3, j0c = (ii & 7) * 8;
-    __nv_bfloat16* row = isC ? sCq + (s * R + r) * LDB : sBw + ((base + s) * R + r) * LDB;
-    const float* bias = (isC ? a.bias_q : a.bias_k) + ((size_t)r * H + h) * S + j0c;
-    float bl[8], bh[8];
-    *reinterpret_cast<float4*>(bl) = __ldg(reinterpret_cast<const float4*>(bias));
-    *reinterpret_cast<float4*>(bl + 4) = __ldg(reinterpret_cast<const float4*>(bias + 4));
-    *reinterpret_cast<float4*>(bh) = __ldg(reinterpret_cast<const float4*>(bias + HALF));
-    *reinterpret_cast<float4*>(bh + 4) = __ldg(reinterpret_cast<const float4*>(bias + HALF + 4));
-    const uint4 ul = *reinterpret_cast<const uint4*>(row + j0c), uh = *reinterpret_cast<const uint4*>(row + j0c + HALF);
-    const __nv_bfloat16* el = reinterpret_cast<const __nv_bfloat16*>(&ul);
-    const __nv_bfloat16* eh = reinterpret_cast<const __nv_bfloat16*>(&uh);
-    float vl[8], vh[8];
-#pragma unroll
-    for (int k = 0; k < 8; ++k) { vl[k] = bf2f(el[k]) + bl[k]; vh[k] = bf2f(eh[k]) + bh[k]; }
-    if (j0c < NA) {
-#pragma unroll
-      for (int k = 0; k < 8; ++k) {
-        const float c = sCs[s * NA + j0c + k], sn = sSn[s * NA + j0c + k];
-        const float l2 = vl[k] * c - vh[k] * sn, h2 = vl[k] * sn + vh[k] * c; vl[k] = l2; vh[k] = h2;
-      }
-    }
-    uint4 pl, ph;
-    pl.x = pack_bf16(vl[0], vl[1]); pl.y = pack_bf16(vl[2], vl[3]); pl.z = pack_bf16(vl[4], vl[5]); pl.w = pack_bf16(vl[6], vl[7]);
-    ph.x = pack_bf16(vh[0], vh[1]); ph.y = pack_bf16(vh[2], vh[3]); ph.z = pack_bf16(vh[4], vh[5]); ph.w = pack_bf16(vh[6], vh[7]);
-    *reinterpret_cast<uint4*>(row + j0c) = pl;
-    *reinterpret_cast<uint4*>(row + j0c + HALF) = ph;
+    const int ii = isC ? rem - R * (HALF / 8) : rem, r = ii >> 3, j0c = (ii & 7) * 8, k = base + s;
+    __nv_bfloat16* row = isC ? sCq + (s * R + r) * LDB : sBw + (k * R + r) * LDB;
+    rotate_chunk(row, (isC ? a.bias_q : a.bias_k) + ((size_t)r * H + h) * S, sCs + k * NA, sSn + k * NA, j0c);
   }
-  if (t == 0) {   // cumulative log-decay over the window
+  if (t == 0) {
     float Lc = 0.f;
     sL[0] = 0.f;
     for (int k = 1; k < nw; ++k) { Lc += sLam[k]; sL[k] = Lc; }
   }
   __syncthreads();
-  // ring append (records of the verify tokens), window weights w(k, s) and decays
   {
-    __nv_bfloat16* brw = a.br + (size_t)slot * a.br_sst + (size_t)h * LT * R * S;
     __nv_bfloat16* xrw = a.xr + (size_t)slot * a.xr_sst + (size_t)h * LT * D;
     float* scrw = a.scr + (size_t)slot * a.scr_sst + (size_t)h * LT * 4;
     float* angrw = a.angr + (size_t)slot * a.angr_sst + (size_t)h * LT * NA;
-    const int per = R * (S / 8) + D / 8 + 1 + NA / 4;
+    const int per = D / 8 + 1 + NA / 4;
     for (int i = t; i < q * per; i += THREADS) {
       const int s = i / per, j = i % per, ph = (org + hc + s) % LT;
-      if (j < R * (S / 8)) {
-        const int r = j >> 4, c = (j & 15) * 8;
-        *reinterpret_cast<uint4*>(brw + ((size_t)ph * R + r) * S + c) = *reinterpret_cast<const uint4*>(sBw + ((base + s) * R + r) * LDB + c);
-      } else if (j < R * (S / 8) + D / 8) {
-        const int c = (j - R * (S / 8)) * 8;
-        *reinterpret_cast<uint4*>(xrw + (size_t)ph * D + c) = *reinterpret_cast<const uint4*>(sX + (base + s) * D + c);
-      } else if (j == R * (S / 8) + D / 8) {
+      if (j < D / 8) {
+        *reinterpret_cast<uint4*>(xrw + (size_t)ph * D + j * 8) = *reinterpret_cast<const uint4*>(sX + (base + s) * D + j * 8);
+      } else if (j == D / 8) {
         *reinterpret_cast<float4*>(scrw + (size_t)ph * 4) = make_float4(sLam[base + s], sGam[base + s], sBet[base + s], 0.f);
       } else {
-        const int c = (j - R * (S / 8) - D / 8 - 1) * 4;
-        *reinterpret_cast<float4*>(angrw + (size_t)ph * NA + c) = *reinterpret_cast<const float4*>(sTh + s * NA + c);
+        const int c = (j - D / 8 - 1) * 4;
+        *reinterpret_cast<float4*>(angrw + (size_t)ph * NA + c) = *reinterpret_cast<const float4*>(sTh + (base + s) * NA + c);
       }
     }
     for (int i = t; i < nw * TQ; i += THREADS) {
@@ -377,7 +508,7 @@ __global__ void __launch_bounds__(THREADS, 1) replay_verify_kernel(const VArgs a
   }
   __syncthreads();
 
-  // ---- 4. G = B'_window C'^T, weighted
+  // ---- 5. G = B'_window C'^T, weighted
   const int nrw = nw * R, mtiles = (nrw + 15) / 16, ntiles = (q * R + 7) / 8;
   for (int job = warp; job < mtiles * ntiles; job += THREADS / 32) {
     const int mt = job / ntiles, nt = job % ntiles;
@@ -402,7 +533,7 @@ __global__ void __launch_bounds__(THREADS, 1) replay_verify_kernel(const VArgs a
   }
   __syncthreads();
 
-  // ---- 5. outputs: warp (rt, ch) takes n8 tiles [4 ch, 4 ch + 4) of the (token, r2) columns
+  // ---- 6. outputs: warp (rt, ch) takes n8 tiles [4 ch, 4 ch + 4) of the (token, r2) columns
   const int nt0 = ch * 4, ntn = max(0, min(4, ntiles - nt0));
   if (ntn > 0) {
     float yw[4][4], ys[4][4];
@@ -410,7 +541,6 @@ __global__ void __launch_bounds__(THREADS, 1) replay_verify_kernel(const VArgs a
     for (int i = 0; i < 4; ++i)
 #pragma unroll
       for (int k = 0; k < 4; ++k) { yw[i][k] = 0.f; ys[i][k] = 0.f; }
-    // window: A[p, (k, r)] = x_k[p] xproj[r][p], B = (w G)
     for (int ks = 0; ks < mtiles; ++ks) {
       uint32_t ahi[4], alo[4];
 #pragma unroll
@@ -433,28 +563,64 @@ __global__ void __launch_bounds__(THREADS, 1) replay_verify_kernel(const VArgs a
         }
       }
     }
-    // checkpoint: A = S (fp32 anchor, hi + lo), B = C'^T
-#pragma unroll 2
-    for (int kk = 0; kk < S; kk += 16) {
-      uint32_t ahi[4], alo[4];
-      const float2 v0 = __ldcg(reinterpret_cast<const float2*>(anch + (size_t)p0 * S + kk + 2 * qd));
-      const float2 v1 = __ldcg(reinterpret_cast<const float2*>(anch + (size_t)p1 * S + kk + 2 * qd));
-      const float2 v2 = __ldcg(reinterpret_cast<const float2*>(anch + (size_t)p0 * S + kk + 8 + 2 * qd));
-      const float2 v3 = __ldcg(reinterpret_cast<const float2*>(anch + (size_t)p1 * S + kk + 8 + 2 * qd));
-      split2(v0.x, v0.y, ahi[0], alo[0]); split2(v1.x, v1.y, ahi[1], alo[1]);
-      split2(v2.x, v2.y, ahi[2], alo[2]); split2(v3.x, v3.y, ahi[3], alo[3]);
+    // checkpoint term S C'^T
+    if (MODE == 1 && !flush) {   // fp8 read copy (f16 products, exact operands), row scale afterwards
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        if (i < ntn) {
-          const __nv_bfloat16* crow = sCq + ((nt0 + i) * 8 + g) * LDB + kk + 2 * qd;
-          uint32_t bfr[2];
-          bfr[0] = *reinterpret_cast<const uint32_t*>(crow);
-          bfr[1] = *reinterpret_cast<const uint32_t*>(crow + 8);
-          mma_bf16(ys[i], alo, bfr); mma_bf16(ys[i], ahi, bfr);
+      for (int ks = 0; ks < 8; ++ks) {
+        uint32_t af[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) af[k] = e4m3x2_to_f16x2_div256(af8[MODE == 1 ? ks : 0][k]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          if (i < ntn) {
+            const __nv_bfloat16* crow = sCq + ((nt0 + i) * 8 + g) * LDB + ks * 16 + 2 * qd;
+            uint32_t bfr[2];
+            bfr[0] = bf16x2_to_f16x2(*reinterpret_cast<const uint32_t*>(crow));
+            bfr[1] = bf16x2_to_f16x2(*reinterpret_cast<const uint32_t*>(crow + 8));
+            mma_f16(ys[i], af, bfr);
+          }
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < 4; ++i) { ys[i][0] *= rsc0; ys[i][1] *= rsc0; ys[i][2] *= rsc1; ys[i][3] *= rsc1; }
+    } else {
+      float hq[2][2] = {{0.f, 0.f}, {0.f, 0.f}};   // Q16 half-row scales of rows p0 / p1
+      if (MODE == 1) {
+        hq[0][0] = asch[p0 * 2]; hq[0][1] = asch[p0 * 2 + 1]; hq[1][0] = asch[p1 * 2]; hq[1][1] = asch[p1 * 2 + 1];
+      }
+#pragma unroll 2
+      for (int ks = 0; ks < 8; ++ks) {
+        const int c = ks * 16 + 2 * qd, hf = ks >> 2;
+        float2 v[4];
+        if (MODE == 0 && !flush) {
+#pragma unroll
+          for (int k = 0; k < 4; ++k) v[k] = af32[MODE == 0 ? ks : 0][k];
+        } else if (MODE == 0) {
+          v[0] = __ldcg(reinterpret_cast<const float2*>(anch32 + (size_t)p0 * S + c));
+          v[1] = __ldcg(reinterpret_cast<const float2*>(anch32 + (size_t)p1 * S + c));
+          v[2] = __ldcg(reinterpret_cast<const float2*>(anch32 + (size_t)p0 * S + c + 8));
+          v[3] = __ldcg(reinterpret_cast<const float2*>(anch32 + (size_t)p1 * S + c + 8));
+        } else {
+          v[0] = q16x2(__ldcg(reinterpret_cast<const unsigned int*>(anch16 + (size_t)p0 * S + c)), hq[0][hf]);
+          v[1] = q16x2(__ldcg(reinterpret_cast<const unsigned int*>(anch16 + (size_t)p1 * S + c)), hq[1][hf]);
+          v[2] = q16x2(__ldcg(reinterpret_cast<const unsigned int*>(anch16 + (size_t)p0 * S + c + 8)), hq[0][hf]);
+          v[3] = q16x2(__ldcg(reinterpret_cast<const unsigned int*>(anch16 + (size_t)p1 * S + c + 8)), hq[1][hf]);
+        }
+        uint32_t ahi[4], alo[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) split2(v[k].x, v[k].y, ahi[k], alo[k]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          if (i < ntn) {
+            const __nv_bfloat16* crow = sCq + ((nt0 + i) * 8 + g) * LDB + c;
+            uint32_t bfr[2];
+            bfr[0] = *reinterpret_cast<const uint32_t*>(crow);
+            bfr[1] = *reinterpret_cast<const uint32_t*>(crow + 8);
+            mma_bf16(ys[i], alo, bfr); mma_bf16(ys[i], ahi, bfr);
+          }
         }
       }
     }
-    // epilogue: column j = 8 nt + 2 qd + {0, 1} -> token s = 2 nt + (qd >> 1), r2 = 2 (qd & 1) + {0, 1}
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       if (i < ntn) {
@@ -492,25 +658,30 @@ int64_t replay_verify_smem(int64_t L, int64_t TQ) {
   return VLayout(NWM, MWP, MQP, (int)TQ).total;
 }
 
-void mamba3_replay_verify(torch::Tensor angle, torch::Tensor anchor, torch::Tensor kp, torch::Tensor vp, torch::Tensor xr,
-                          torch::Tensor br, torch::Tensor scr, torch::Tensor cnt, torch::Tensor angr,
+void mamba3_replay_verify(torch::Tensor angle, torch::Tensor anchor, c10::optional<torch::Tensor> asc,
+                          c10::optional<torch::Tensor> rd, c10::optional<torch::Tensor> rds,
+                          torch::Tensor kp, torch::Tensor vp, torch::Tensor xr, torch::Tensor bsh, torch::Tensor scr,
+                          torch::Tensor cnt, torch::Tensor angr,
                           torch::Tensor x, torch::Tensor z, torch::Tensor A, torch::Tensor dt, torch::Tensor trap,
                           torch::Tensor bc, torch::Tensor angp, torch::Tensor bias_q, torch::Tensor bias_k,
                           torch::Tensor xproj, torch::Tensor zproj, torch::Tensor outproj, torch::Tensor Dp,
                           torch::Tensor slots, torch::Tensor qsl, torch::Tensor nacc, torch::Tensor y, int64_t L, int64_t TQ) {
   const int H = anchor.size(1), LT = xr.size(2), nd = slots.size(0);
-  TORCH_CHECK(anchor.dtype() == torch::kFloat32 && anchor.size(2) == D && anchor.size(3) == S && kp.size(1) == R && angle.size(2) == NA,
-              "Olala replay verify: fp32 anchor, D 64, S 128, R 4, 32 angles");
-  TORCH_CHECK(TQ >= 1 && TQ <= 16 && L >= 2 && LT >= L + TQ, "Olala replay verify: 1 <= max q <= 16, ring >= L + q");
-  TORCH_CHECK(br.size(2) == LT && br.size(3) == R && br.size(4) == S && scr.size(2) == LT && scr.size(3) == 4 && cnt.size(2) == 4
+  const bool q16 = anchor.dtype() == torch::kInt16;
+  TORCH_CHECK((anchor.dtype() == torch::kFloat32 || q16) && anchor.size(2) == D && anchor.size(3) == S && kp.size(1) == R && angle.size(2) == NA,
+              "Olala replay verify: fp32 or Q16 anchor, D 64, S 128, R 4, 32 angles");
+  TORCH_CHECK(!q16 || (asc.has_value() && rd.has_value() && rds.has_value()), "Q16 anchor needs its scales and the fp8 read copy");
+  TORCH_CHECK(TQ >= 1 && TQ <= 16 && L >= 2 && LT >= std::max(L, TQ) + TQ, "Olala replay verify: 1 <= max q <= 16, ring >= max(L, q) + q");
+  TORCH_CHECK(bsh.size(1) == LT && bsh.size(2) == R && bsh.size(3) == S && scr.size(2) == LT && scr.size(3) == 4 && cnt.size(2) == 4
               && angr.size(2) == LT && angr.size(3) == NA);
   TORCH_CHECK(anchor.stride(3) == 1 && anchor.stride(2) == S && anchor.stride(1) == D * S && kp.stride(1) == H * S && kp.stride(2) == S
-              && vp.stride(1) == D && xr.stride(1) == LT * D && xr.stride(2) == D && br.stride(1) == LT * R * S && br.stride(2) == R * S
-              && br.stride(3) == S && scr.stride(1) == LT * 4 && cnt.stride(1) == 4 && angle.stride(1) == NA && angr.stride(1) == LT * NA
+              && vp.stride(1) == D && xr.stride(1) == LT * D && xr.stride(2) == D && bsh.stride(1) == R * S && bsh.stride(2) == S
+              && scr.stride(1) == LT * 4 && cnt.stride(1) == 4 && angle.stride(1) == NA && angr.stride(1) == LT * NA
               && angr.stride(2) == NA, "Olala replay verify: pool inner dims must be contiguous");
-  TORCH_CHECK((anchor.stride(0) * 4) % 16 == 0 && (kp.stride(0) * 2) % 16 == 0 && (vp.stride(0) * 2) % 16 == 0 && (xr.stride(0) * 2) % 16 == 0
-              && (br.stride(0) * 2) % 16 == 0 && (scr.stride(0) * 4) % 16 == 0 && (angr.stride(0) * 4) % 16 == 0
-              && (angle.stride(0) * 4) % 16 == 0, "pool slot strides must be 16B aligned");
+  TORCH_CHECK((anchor.stride(0) * anchor.element_size()) % 16 == 0 && (kp.stride(0) * 2) % 16 == 0 && (vp.stride(0) * 2) % 16 == 0
+              && (xr.stride(0) * 2) % 16 == 0 && (bsh.stride(0) * 2) % 16 == 0 && (scr.stride(0) * 4) % 16 == 0
+              && (angr.stride(0) * 4) % 16 == 0 && (angle.stride(0) * 4) % 16 == 0, "pool slot strides must be 16B aligned");
+  if (q16) TORCH_CHECK(asc->stride(1) == D * 2 && asc->stride(2) == 2 && rd->stride(1) == D * S && rd->stride(2) == S && rds->stride(1) == D);
   TORCH_CHECK(bc.stride(-1) == 1 && bc.stride(-2) == S && bc.stride(1) == R * S && (bc.stride(0) * 2) % 16 == 0
               && reinterpret_cast<uintptr_t>(bc.data_ptr()) % 16 == 0, "bn_cn: (N, 2, R, S) rows, 16B aligned");
   TORCH_CHECK(x.is_contiguous() && z.is_contiguous() && A.is_contiguous() && dt.is_contiguous() && trap.is_contiguous() && angp.stride(1) == 1);
@@ -519,12 +690,15 @@ void mamba3_replay_verify(torch::Tensor angle, torch::Tensor anchor, torch::Tens
               && qsl.dtype() == torch::kInt32 && nacc.dtype() == torch::kInt32);
   if (nd == 0) return;
   VArgs a{};
-  a.angle = angle.data_ptr<float>(); a.anchor = anchor.data_ptr<float>();
+  a.angle = angle.data_ptr<float>(); a.anchor = anchor.data_ptr();
+  a.asc = q16 ? asc->data_ptr<float>() : nullptr; a.rd = q16 ? reinterpret_cast<uint8_t*>(rd->data_ptr()) : nullptr;
+  a.rds = q16 ? rds->data_ptr<float>() : nullptr;
   a.kp = reinterpret_cast<__nv_bfloat16*>(kp.data_ptr()); a.vp = reinterpret_cast<__nv_bfloat16*>(vp.data_ptr());
-  a.xr = reinterpret_cast<__nv_bfloat16*>(xr.data_ptr()); a.br = reinterpret_cast<__nv_bfloat16*>(br.data_ptr());
+  a.xr = reinterpret_cast<__nv_bfloat16*>(xr.data_ptr()); a.bsh = reinterpret_cast<__nv_bfloat16*>(bsh.data_ptr());
   a.scr = scr.data_ptr<float>(); a.cnt = cnt.data_ptr<int>(); a.angr = angr.data_ptr<float>();
-  a.ang_sst = angle.stride(0); a.anc_sst = anchor.stride(0); a.kp_sst = kp.stride(0); a.vp_sst = vp.stride(0);
-  a.xr_sst = xr.stride(0); a.br_sst = br.stride(0); a.scr_sst = scr.stride(0); a.cnt_sst = cnt.stride(0); a.angr_sst = angr.stride(0);
+  a.ang_sst = angle.stride(0); a.anc_sst = anchor.stride(0); a.asc_sst = q16 ? asc->stride(0) : 0; a.rd_sst = q16 ? rd->stride(0) : 0;
+  a.rds_sst = q16 ? rds->stride(0) : 0; a.kp_sst = kp.stride(0); a.vp_sst = vp.stride(0);
+  a.xr_sst = xr.stride(0); a.bsh_sst = bsh.stride(0); a.scr_sst = scr.stride(0); a.cnt_sst = cnt.stride(0); a.angr_sst = angr.stride(0);
   a.P = anchor.size(0); a.H = H; a.L = (int)L; a.LT = LT; a.TQ = (int)TQ;
   a.NWM = 1 + (int)std::max(L, TQ); a.MWP = (a.NWM * R + 15) / 16 * 16; a.MQP = ((int)TQ * R + 15) / 16 * 16;
   a.A = A.data_ptr<float>(); a.dt = dt.data_ptr<float>(); a.trap = trap.data_ptr<float>();
@@ -539,8 +713,12 @@ void mamba3_replay_verify(torch::Tensor angle, torch::Tensor anchor, torch::Tens
   int dev = 0, maxs = 0; cudaGetDevice(&dev); cudaDeviceGetAttribute(&maxs, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
   TORCH_CHECK(smem <= maxs, "Olala replay verify: ", smem, " B of shared memory needed, ", maxs, " available (lower L)");
   auto stream = c10::cuda::getCurrentCUDAStream();
-  cudaFuncSetAttribute(replay_verify_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-  replay_verify_kernel<<<dim3(H, nd), THREADS, smem, stream>>>(a);
+  auto launch = [&](auto kernel) {
+    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    kernel<<<dim3(H, nd), THREADS, smem, stream>>>(a);
+  };
+  if (q16) launch(replay_verify_kernel<1>);
+  else launch(replay_verify_kernel<0>);
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {

@@ -129,14 +129,14 @@ def mamba3_state_dtype(
             )
         return (torch.float32, torch.int16, state_dtype, state_dtype, torch.float32)
     if rc is not None and spec_tokens > 0:
-        from vllm.model_executor.layers.mamba.olala.replay_spec import spec_state_dtypes
+        from vllm.model_executor.layers.mamba.olala.replay_spec import spec_anchor_dtype, spec_state_dtypes
 
         if mamba_ssm_cache_dtype not in ("auto", "float32"):
             raise ValueError(
-                "ReplaySSM speculative verify keeps an fp32 checkpoint; got "
+                "ReplaySSM speculative verify keeps an fp32 or Q16 checkpoint (OLALA_REPLAY_SPEC_ANCHOR); got "
                 f"--mamba-ssm-cache-dtype {mamba_ssm_cache_dtype}"
             )
-        return (torch.float32, torch.float32, state_dtype, state_dtype) + spec_state_dtypes()
+        return (torch.float32, spec_anchor_dtype(), state_dtype, state_dtype) + spec_state_dtypes()
     if mamba_ssm_cache_dtype == "auto":
         # ReplaySSM rounds its anchor once per window, not every step: bf16
         # holds fp32 quality there (see ReplayConfig)

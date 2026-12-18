@@ -304,10 +304,20 @@ def _spec_combine_kernel(
 _BN = int(os.environ.get("OLALA_TPA_SPEC_BN", "16"))
 
 
-def _kernel_choice() -> str:
-    """OLALA_TPA_SPEC_KERNEL: fp (default: factor products, csrc/tpa_factor_verify_fp_sm80.cu), recon (K / V tiles
-    rebuilt per head group, csrc/tpa_factor_verify_sm80.cu) or triton (the reference above)."""
-    return os.environ.get("OLALA_TPA_SPEC_KERNEL", "fp")
+# Verify lengths up to this use the factor-product kernel, longer ones the reconstruct-then-attend kernel (A4500,
+# per layer: factor products cost ~4x dense attention FLOPs, invisible while memory-bound, dominant at T = 16:
+# ctx 8k 1 req T4 209 vs 306 us, T16 775 vs 362 us)
+_FP_MAX_T = int(os.environ.get("OLALA_TPA_SPEC_FP_MAX_T", "6"))
+
+
+def _kernel_choice(max_qlen: int = 1) -> str:
+    """OLALA_TPA_SPEC_KERNEL: auto (default: fp for T <= _FP_MAX_T, recon above), fp (factor products,
+    csrc/tpa_factor_verify_fp_sm80.cu), recon (K / V tiles rebuilt per head group, csrc/tpa_factor_verify_sm80.cu)
+    or triton (the reference above)."""
+    k = os.environ.get("OLALA_TPA_SPEC_KERNEL", "auto")
+    if k == "auto":
+        return "fp" if max_qlen <= _FP_MAX_T else "recon"
+    return k
 
 
 @lru_cache(maxsize=1)
@@ -423,7 +433,7 @@ def factor_spec_attention(q, kplane, vplane, block_table, seq_lens, qsl, max_qle
     if nd == 0:
         return out
     if _use_cuda(q, hkv, gq, rank, head_dim, max_qlen):
-        fn = _cuda_attention if _kernel_choice() == "recon" else _cuda_attention_fp
+        fn = _cuda_attention if _kernel_choice(max_qlen) == "recon" else _cuda_attention_fp
         return fn(q, kplane, vplane, block_table, seq_lens, qsl, max_qlen, sm_scale, softcap, block_size, out, nsplit,
                   hkv, gq, head_dim)
     rowp = rank * head_dim + 2 * hkv * rank

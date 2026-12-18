@@ -48,7 +48,7 @@ from vllm.model_executor.layers.mamba.olala.mamba3_step_cuda import (
     replay_step_supported,
 )
 from vllm.model_executor.layers.mamba.olala.replay import replay_reset
-from vllm.model_executor.layers.mamba.olala.replay_spec import replay_spec_reset, replay_verify
+from vllm.model_executor.layers.mamba.olala.replay_spec import replay_spec_anchor, replay_spec_reset, replay_verify
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -593,6 +593,9 @@ class OlalaMamba3Mixer(PluggableLayer, MambaBase):
                     "OLALA_REPLAY_SSM with speculative decoding needs sm_80+ and the Olala 7A1B "
                     "Mamba3 shapes (headdim 64, d_state 128, mimo 4, 32 angles, 1 group)."
                 )
+            if replay_spec_anchor() == "q16":
+                # Q16 anchor: the prefill state pass writes it with its scales (pools[4])
+                self._n_pools = 5
         elif self._replay is not None:
             if not (
                 replay_step_supported(
@@ -631,7 +634,7 @@ class OlalaMamba3Mixer(PluggableLayer, MambaBase):
         # are a hard precondition rather than something we can cast around.
         _, ssm_dtype, k_dtype, v_dtype = dtypes[:4]
         if ssm_dtype not in (torch.float32, torch.bfloat16) and not (
-            self._q16 and ssm_dtype == torch.int16
+            (self._q16 or self._n_pools == 5) and ssm_dtype == torch.int16
         ):
             raise ValueError(
                 f"Olala mamba3 supports an fp32 or bf16 SSM state, got "
@@ -1384,7 +1387,7 @@ class OlalaMamba3Mixer(PluggableLayer, MambaBase):
         bias_q, bias_k, xpj, zpj, outpj = self._decode_const_weights()
         y = torch.zeros(ndt, H, D, dtype=u.dtype, device=u.device)
         replay_verify(
-            tuple(all_pools[:9]), x, z, _A, DT, trap, bn_cn, angle, bias_q, bias_k, xpj, zpj, outpj,
+            tuple(all_pools), x, z, _A, DT, trap, bn_cn, angle, bias_q, bias_k, xpj, zpj, outpj,
             self.D, md.state_indices_tensor[: md.num_decodes], spec.query_start_loc_d,
             spec.num_accepted_tokens, y, self._replay.buffer_len, spec.max_qlen,
         )
