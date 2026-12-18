@@ -40,6 +40,8 @@ hi + lo bf16 terms). Triton, so one implementation serves sm_80 to sm_100.
 from __future__ import annotations
 
 import math
+import os
+from functools import lru_cache
 
 import torch
 
@@ -286,6 +288,36 @@ def _replay_verify_kernel(
              mask=smask[None, :])
 
 
+_F32: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _f32(w: torch.Tensor) -> torch.Tensor:
+    """fp32 copy of a small constant parameter, cached by storage (stable address for CUDA graphs)."""
+    if w.dtype == torch.float32:
+        return w
+    e = _F32.get(w.data_ptr())
+    if e is None:
+        e = _F32[w.data_ptr()] = (w, w.detach().float().contiguous())
+    return e[1]
+
+
+@lru_cache(maxsize=1)
+def _load_cuda():
+    from vllm.model_executor.layers.mamba.olala.jit import load_extension
+
+    major, minor = torch.cuda.get_device_capability()
+    sm = f"{major}{minor}"
+    return load_extension(f"olala_mamba3_replay_verify_sm{sm}", "mamba3_replay_verify.cu",
+                          ["-O3", "-std=c++20", f"-gencode=arch=compute_{sm},code=sm_{sm}"])
+
+
+def _use_cuda(anchor: torch.Tensor) -> bool:
+    """csrc/mamba3_replay_verify.cu (tensor cores, sm_80+) unless OLALA_REPLAY_SPEC_KERNEL=triton."""
+    if os.environ.get("OLALA_REPLAY_SPEC_KERNEL", "cuda") == "triton":
+        return False
+    return torch.cuda.get_device_capability(anchor.device) >= (8, 0)
+
+
 def replay_verify(pools, x, z, A, dt, trap, bn_cn, angle_proj, bias_q, bias_k, xproj, zproj, outproj, Dp,
                   slots, qsl, num_accepted, y, buffer_len: int, max_qlen: int) -> None:
     """ReplaySSM verify of the decode tokens (qsl-delimited per request, decodes first).
@@ -308,8 +340,16 @@ def replay_verify(pools, x, z, A, dt, trap, bn_cn, angle_proj, bias_q, bias_k, x
         assert t.is_contiguous()
     assert bn_cn.stride(-1) == 1 and bn_cn.stride(-2) == S and bn_cn.stride(1) == R * S
     assert angle_proj.stride(-1) == 1
+    # the committed window can hold max(L, T) records with T the configured verify length (the ring is L + T),
+    # whatever this batch's longest request: size the window on T, the token tiles on this batch
+    t_cfg = LT - buffer_len
+    if _use_cuda(anchor):
+        _load_cuda().verify(angle, anchor, kp, vp, xr, br, scr, cnt, angr, x, z, A, dt, trap, bn_cn, angle_proj,
+                            bias_q, bias_k, xproj, zproj, outproj, _f32(Dp), slots, qsl, num_accepted, y,
+                            buffer_len, t_cfg)
+        return
     QP = max(4, triton.next_power_of_2(max_qlen))
-    NWP = max(4, triton.next_power_of_2(1 + max(buffer_len, max_qlen)))
+    NWP = max(4, triton.next_power_of_2(1 + max(buffer_len, t_cfg)))
     _replay_verify_kernel[(nd, H)](
         angle, angle.stride(0), anchor, anchor.stride(0), kp, kp.stride(0), vp, vp.stride(0),
         xr, xr.stride(0), br, br.stride(0), scr, scr.stride(0), cnt, cnt.stride(0), angr, angr.stride(0),

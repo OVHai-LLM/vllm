@@ -28,6 +28,7 @@ K/V tile once for its 4T rows costs ~4x fewer tensor-core FLOPs than the factor 
 from __future__ import annotations
 
 import os
+from functools import lru_cache
 
 import torch
 
@@ -303,6 +304,106 @@ def _spec_combine_kernel(
 _BN = int(os.environ.get("OLALA_TPA_SPEC_BN", "16"))
 
 
+def _kernel_choice() -> str:
+    """OLALA_TPA_SPEC_KERNEL: fp (default: factor products, csrc/tpa_factor_verify_fp_sm80.cu), recon (K / V tiles
+    rebuilt per head group, csrc/tpa_factor_verify_sm80.cu) or triton (the reference above)."""
+    return os.environ.get("OLALA_TPA_SPEC_KERNEL", "fp")
+
+
+@lru_cache(maxsize=1)
+def _load_cuda():
+    from vllm.model_executor.layers.mamba.olala.jit import load_extension
+
+    major, minor = torch.cuda.get_device_capability()
+    sm = f"{major}{minor}"
+    return load_extension(f"olala_tpa_factor_verify_sm{sm}", "tpa_factor_verify_sm80.cu",
+                          ["-O3", "-std=c++20", f"-gencode=arch=compute_{sm},code=sm_{sm}"])
+
+
+@lru_cache(maxsize=1)
+def _load_cuda_fp():
+    from vllm.model_executor.layers.mamba.olala.jit import load_extension
+
+    major, minor = torch.cuda.get_device_capability()
+    sm = f"{major}{minor}"
+    return load_extension(f"olala_tpa_factor_verify_fp_sm{sm}", "tpa_factor_verify_fp_sm80.cu",
+                          ["-O3", "-std=c++20", f"-gencode=arch=compute_{sm},code=sm_{sm}"])
+
+
+def _cuda_attention_fp(q, kplane, vplane, block_table, seq_lens, qsl, max_qlen, sm_scale, softcap, block_size, out,
+                       nsplit, hkv, gq, head_dim):
+    ext = _load_cuda_fp()
+    nd = qsl.shape[0] - 1
+    if nsplit is None:
+        # two 416-thread CTAs per SM: about two waves of CTAs; CTAs per split = requests x token groups
+        sms = torch.cuda.get_device_properties(q.device).multi_processor_count
+        tt = 4 if max_qlen >= 4 else (2 if max_qlen >= 2 else 1)
+        per_split = nd * ((max_qlen + tt - 1) // tt)
+        want, nsplit = max(1, (2 * sms) // max(1, per_split)), 1
+        while nsplit * 2 <= min(want, 32):
+            nsplit *= 2
+    rph = (gq * max_qlen + 15) // 16 * 16
+    bt = block_table if block_table.dtype == torch.int32 else block_table.to(torch.int32)
+    sl = seq_lens if seq_lens.dtype == torch.int32 else seq_lens.to(torch.int32)
+    qs = qsl if qsl.dtype == torch.int32 else qsl.to(torch.int32)
+    if nsplit > 1:
+        po = torch.empty(nd, hkv, nsplit, rph, head_dim, dtype=torch.float32, device=q.device)
+        pm = torch.empty(nd, hkv, nsplit, rph, dtype=torch.float32, device=q.device)
+        pl = torch.empty_like(pm)
+    else:
+        po = pm = pl = torch.empty(0, dtype=torch.float32, device=q.device)
+    ext.verify(q, kplane, vplane, bt, sl, qs, out, po, pm, pl, max_qlen, nsplit, rph, float(sm_scale), float(softcap),
+               int(block_size))
+    if nsplit > 1:
+        _spec_combine_kernel[(nd, hkv, gq * max_qlen)](
+            po, pm, pl, qs, out, out.stride(0), HKV=hkv, GQ=gq, D=head_dim, M=rph, NSPLIT=nsplit, num_warps=4,
+        )
+    return out
+
+
+@lru_cache(maxsize=32)
+def _heads_per_cta(max_qlen: int) -> int:
+    return int(_load_cuda().heads_per_cta(max_qlen))
+
+
+def _use_cuda(q, hkv, gq, rank, head_dim, max_qlen) -> bool:
+    """A CUDA kernel (sm_80+, Olala 7A1B shapes) unless OLALA_TPA_SPEC_KERNEL=triton."""
+    if _kernel_choice() == "triton":
+        return False
+    return (hkv == 12 and gq == 4 and rank == 4 and head_dim == 128 and 1 <= max_qlen <= 16
+            and torch.cuda.get_device_capability(q.device) >= (8, 0))
+
+
+def _cuda_attention(q, kplane, vplane, block_table, seq_lens, qsl, max_qlen, sm_scale, softcap, block_size, out,
+                    nsplit, hkv, gq, head_dim):
+    ext = _load_cuda()
+    nd = qsl.shape[0] - 1
+    if nsplit is None:
+        # about one wave of CTAs (one 384-thread CTA per SM): CTAs per split = requests x head groups
+        sms = torch.cuda.get_device_properties(q.device).multi_processor_count
+        per_split = nd * (hkv // _heads_per_cta(max_qlen))
+        want, nsplit = max(1, sms // max(1, per_split)), 1
+        while nsplit * 2 <= min(want, 32):
+            nsplit *= 2
+    rph = (gq * max_qlen + 15) // 16 * 16
+    bt = block_table if block_table.dtype == torch.int32 else block_table.to(torch.int32)
+    sl = seq_lens if seq_lens.dtype == torch.int32 else seq_lens.to(torch.int32)
+    qs = qsl if qsl.dtype == torch.int32 else qsl.to(torch.int32)
+    if nsplit > 1:
+        po = torch.empty(nd, hkv, nsplit, rph, head_dim, dtype=torch.float32, device=q.device)
+        pm = torch.empty(nd, hkv, nsplit, rph, dtype=torch.float32, device=q.device)
+        pl = torch.empty_like(pm)
+    else:
+        po = pm = pl = torch.empty(0, dtype=torch.float32, device=q.device)
+    ext.verify(q, kplane, vplane, bt, sl, qs, out, po, pm, pl, max_qlen, nsplit, float(sm_scale), float(softcap),
+               int(block_size))
+    if nsplit > 1:
+        _spec_combine_kernel[(nd, hkv, gq * max_qlen)](
+            po, pm, pl, qs, out, out.stride(0), HKV=hkv, GQ=gq, D=head_dim, M=rph, NSPLIT=nsplit, num_warps=4,
+        )
+    return out
+
+
 def spec_num_splits(num_reqs: int, num_sms: int | None = None) -> int:
     """Splits per (request, kv head): about two waves of programs (static per batch size: CUDA-graph safe)."""
     if num_sms is None:
@@ -321,6 +422,10 @@ def factor_spec_attention(q, kplane, vplane, block_table, seq_lens, qsl, max_qle
     nd = qsl.shape[0] - 1
     if nd == 0:
         return out
+    if _use_cuda(q, hkv, gq, rank, head_dim, max_qlen):
+        fn = _cuda_attention if _kernel_choice() == "recon" else _cuda_attention_fp
+        return fn(q, kplane, vplane, block_table, seq_lens, qsl, max_qlen, sm_scale, softcap, block_size, out, nsplit,
+                  hkv, gq, head_dim)
     rowp = rank * head_dim + 2 * hkv * rank
     off_c, off_d = rank * head_dim, rank * head_dim + hkv * rank
     M = max(16, triton.next_power_of_2(gq * max_qlen))
