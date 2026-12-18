@@ -59,7 +59,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, FullAttentionSpec, KVCache
 
 HQ, HKV, RANK, HEAD_DIM = 48, 12, 4, 128
 HQP = 64  # query heads padded to the kernel's accumulator rows
-ROWP = RANK * HEAD_DIM + 2 * HKV * RANK  # 608 bf16 per plane row
+ROWP = RANK * HEAD_DIM + 2 * HKV * RANK  # 608 values per plane row (bf16 or fp16, factor_cache_dtype)
 OFF_C, OFF_D = RANK * HEAD_DIM, RANK * HEAD_DIM + HKV * RANK
 TILE = 13  # tokens per kernel tile; block sizes are multiples of it
 TARGET_CTAS = 400  # ~3 CTAs per SM on GH200 (Hopper kernel)
@@ -99,6 +99,27 @@ def factor_cache_enabled() -> bool:
         )
         return False
     return True
+
+
+@lru_cache(maxsize=4)
+def factor_cache_dtype(model_dtype: torch.dtype) -> torch.dtype:
+    """Element type of the factor rows (OLALA_TPA_FACTOR_DTYPE): ``auto`` (default) = fp16 on sm_8x, whose decode and
+    verify kernels take it, else the model dtype; ``bf16``; ``fp16``.
+
+    fp16 holds the factors' range (|B'| < ~2, |C|, |D| < ~20; the writers round their fp32 values once, to fp16) with
+    3 more mantissa bits than bf16, and its kernels rebuild K / V in packed fp16 arithmetic, without the bf16 -> fp32
+    conversions (integer instructions, half rate on sm_86 / sm_89) that a bf16 cache needs."""
+    v = os.environ.get("OLALA_TPA_FACTOR_DTYPE", "auto").strip().lower()
+    major = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() else 0
+    if v in ("bf16", "bfloat16"):
+        return torch.bfloat16
+    if v in ("fp16", "float16", "half"):
+        if major != 8:
+            raise ValueError("OLALA_TPA_FACTOR_DTYPE=fp16: the fp16 factor cache needs the sm_80 kernels (sm_8x GPUs)")
+        return torch.float16
+    if v != "auto":
+        raise ValueError(f"OLALA_TPA_FACTOR_DTYPE must be auto, bf16 or fp16, got {v!r}")
+    return torch.float16 if major == 8 else model_dtype
 
 
 # --------------------------------------------------------------------------
@@ -304,7 +325,7 @@ class OlalaTPAFactorCache(nn.Module, AttentionLayerBase):
             block_size=self._block_size,
             num_kv_heads=1,
             head_size=ROWP,
-            dtype=self.dtype,
+            dtype=factor_cache_dtype(self.dtype),
         )
 
 
@@ -340,6 +361,14 @@ def factor_rows(
 
 
 @triton.jit
+def plane_cast(v, plane_ptr):
+    """A factor value -> the planes' element type; fp16 planes saturate at +-65504 (never inf / NaN downstream)."""
+    if plane_ptr.dtype.element_ty == tl.float16:
+        v = tl.minimum(tl.maximum(v, -65504.0), 65504.0)
+    return v.to(plane_ptr.dtype.element_ty)
+
+
+@triton.jit
 def _write_rows_kernel(plane_ptr, slots_ptr, rows_ptr, bstride, block_size, W: tl.constexpr, BW: tl.constexpr):
     i = tl.program_id(0)
     slot = tl.load(slots_ptr + i).to(tl.int64)
@@ -348,7 +377,7 @@ def _write_rows_kernel(plane_ptr, slots_ptr, rows_ptr, bstride, block_size, W: t
     c = tl.arange(0, BW)
     v = tl.load(rows_ptr + i.to(tl.int64) * W + c, mask=c < W)
     tl.store(plane_ptr + (slot // block_size) * bstride + (slot % block_size) * W + c,
-             v.to(plane_ptr.dtype.element_ty), mask=c < W)
+             plane_cast(v, plane_ptr), mask=c < W)
 
 
 def write_rows(plane: torch.Tensor, slots: torch.Tensor, rows: torch.Tensor) -> None:
@@ -452,13 +481,14 @@ _RECON_NW = int(os.environ.get("OLALA_RECON_NW", "4"))
 
 
 def reconstruct_dense_kv(kplane: torch.Tensor, vplane: torch.Tensor, block_tables: torch.Tensor,
-                         lengths: list[int]) -> tuple[torch.Tensor, torch.Tensor]:
-    """Dense (sum(lengths), HKV, D) K and V of several requests, concatenated, in one kernel."""
+                         lengths: list[int], out_dtype: torch.dtype | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    """Dense (sum(lengths), HKV, D) K and V of several requests, concatenated, in one kernel (fp32 sums rounded
+    once to ``out_dtype``, default the planes' dtype)."""
     total = sum(lengths)
     dev = kplane.device
     assert kplane.stride(1) == ROWP and kplane.stride(2) == 1 and vplane.stride(0) == kplane.stride(0)
-    k_out = torch.empty(total, HKV, HEAD_DIM, dtype=kplane.dtype, device=dev)
-    v_out = torch.empty(total, HKV, HEAD_DIM, dtype=vplane.dtype, device=dev)
+    k_out = torch.empty(total, HKV, HEAD_DIM, dtype=out_dtype or kplane.dtype, device=dev)
+    v_out = torch.empty(total, HKV, HEAD_DIM, dtype=out_dtype or vplane.dtype, device=dev)
     starts = [0]
     for L in lengths[:-1]:
         starts.append(starts[-1] + L)
@@ -474,7 +504,8 @@ def reconstruct_dense_kv(kplane: torch.Tensor, vplane: torch.Tensor, block_table
     return k_out, v_out
 
 
-def reconstruct_dense_batched(plane: torch.Tensor, block_tables: torch.Tensor, lengths: list[int]) -> torch.Tensor:
+def reconstruct_dense_batched(plane: torch.Tensor, block_tables: torch.Tensor, lengths: list[int],
+                              out_dtype: torch.dtype | None = None) -> torch.Tensor:
     """Dense (sum(lengths), H, D) K or V of several requests, concatenated (torch reference;
     the prefill path uses the fused :func:`reconstruct_dense_kv`).
 
@@ -496,7 +527,7 @@ def reconstruct_dense_batched(plane: torch.Tensor, block_tables: torch.Tensor, l
     Bprev = torch.cat([torch.zeros_like(B[:1]), B[:-1]], dim=0)
     Bprev = Bprev.masked_fill((t_idx == 0).view(total, 1, 1), 0.0)  # no previous token at a request start
     out = torch.einsum("lhr,lrd->lhd", C, B) + torch.einsum("lhr,lrd->lhd", Dc, Bprev)
-    return out.to(plane.dtype)
+    return out.to(out_dtype or plane.dtype)
 
 
 # --------------------------------------------------------------------------
@@ -570,20 +601,20 @@ def _factor_decode_write_kernel(
     cv = av_cur * ((1.0 - a_v) / R)
     dv = av_prev * (a_v / R)
     m_r = valid & (offr >= 0)
-    tl.store(kplane_ptr + crow + OFF_C_ + h * R + offr, ck.to(kplane_ptr.dtype.element_ty), mask=m_r)
-    tl.store(kplane_ptr + crow + OFF_D_ + h * R + offr, dk.to(kplane_ptr.dtype.element_ty), mask=m_r)
-    tl.store(vplane_ptr + crow + OFF_C_ + h * R + offr, cv.to(vplane_ptr.dtype.element_ty), mask=m_r)
-    tl.store(vplane_ptr + crow + OFF_D_ + h * R + offr, dv.to(vplane_ptr.dtype.element_ty), mask=m_r)
+    tl.store(kplane_ptr + crow + OFF_C_ + h * R + offr, plane_cast(ck, kplane_ptr), mask=m_r)
+    tl.store(kplane_ptr + crow + OFF_D_ + h * R + offr, plane_cast(dk, kplane_ptr), mask=m_r)
+    tl.store(vplane_ptr + crow + OFF_C_ + h * R + offr, plane_cast(cv, vplane_ptr), mask=m_r)
+    tl.store(vplane_ptr + crow + OFF_D_ + h * R + offr, plane_cast(dv, vplane_ptr), mask=m_r)
 
     # ---- factor rows: heads 0..R-1 write Bk' row h (norm gain folded), heads R..2R-1 write Bv row h-R
     kw = (1.0 + tl.load(kw_ptr + offs).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
     if h < R:
         b = tl.load(bk_ptr + n * sb_n + h * D + offs).to(tl.float32)
-        tl.store(kplane_ptr + crow + h * D + offs, (b * kw).to(kplane_ptr.dtype.element_ty), mask=valid & (offs >= 0))
+        tl.store(kplane_ptr + crow + h * D + offs, plane_cast(b * kw, kplane_ptr), mask=valid & (offs >= 0))
     elif h < 2 * R:
         hr = h - R
         b = tl.load(bv_ptr + n * sb_n + hr * D + offs)
-        tl.store(vplane_ptr + crow + hr * D + offs, b.to(vplane_ptr.dtype.element_ty), mask=valid & (offs >= 0))
+        tl.store(vplane_ptr + crow + hr * D + offs, plane_cast(b, vplane_ptr), mask=valid & (offs >= 0))
 
     # ---- q heads of this kv group: norm + scalable-softmax scale (eager rounding points)
     qw = (1.0 + tl.load(qw_ptr + offs).to(tl.float32)).to(tl.bfloat16).to(tl.float32)

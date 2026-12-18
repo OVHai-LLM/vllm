@@ -12,6 +12,7 @@
 #include <torch/extension.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
 #include <cstdint>
@@ -54,6 +55,31 @@ __device__ __forceinline__ void mma16816(float* d, const uint32_t* a, uint32_t b
 }
 __device__ __forceinline__ uint32_t pack_bf16(float lo, float hi) { __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi); return *reinterpret_cast<uint32_t*>(&v); }
 
+// Factor-cache element type: bf16 (F16 = false) or fp16 (F16 = true: fp16 factor operands, q converted once)
+template <bool F16>
+__device__ __forceinline__ void mma_t(float* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
+  if constexpr (F16) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+  } else {
+    mma16816(d, a, b0, b1);
+  }
+}
+template <bool F16>
+__device__ __forceinline__ uint32_t pack_t(float lo, float hi) {
+  if constexpr (F16) { const __half2 v = __floats2half2_rn(lo, hi); return *reinterpret_cast<const uint32_t*>(&v); }
+  else return pack_bf16(lo, hi);
+}
+template <bool F16>
+__device__ __forceinline__ float2 ld2f(const __nv_bfloat16* p) {   // two consecutive factor values as floats
+  if constexpr (F16) return __half22float2(*reinterpret_cast<const __half2*>(p));
+  else return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(p));
+}
+__device__ __forceinline__ uint32_t bf16x2_to_f16x2(uint32_t v) {   // q operand of the fp16 kernels (exact in range)
+  const __half2 h = __floats2half2_rn(__uint_as_float(v << 16), __uint_as_float(v & 0xffff0000u));
+  return *reinterpret_cast<const uint32_t*>(&h);
+}
+
 struct Args {
   const __nv_bfloat16* kpl; const __nv_bfloat16* vpl; long long bstride; int BS;
   const __nv_bfloat16* q; long long q_rs;
@@ -89,7 +115,7 @@ __device__ __forceinline__ void load_tile(Smem& S, int buf, const __nv_bfloat16*
   }
 }
 
-template <int TT>
+template <int TT, bool F16>
 __global__ void __launch_bounds__(3 * TT * 32 + 32) tpa_verify_fp_kernel(const Args a) {
   constexpr int NCW = 3 * TT, CTH = NCW * 32, THREADS = CTH + 32;
   extern __shared__ __align__(128) char smem_raw[];
@@ -131,6 +157,10 @@ __global__ void __launch_bounds__(3 * TT * 32 + 32) tpa_verify_fp_kernel(const A
       qa[ks][1] = tv ? *reinterpret_cast<const uint32_t*>(qb + row1 * D + col) : 0u;
       qa[ks][2] = tv ? *reinterpret_cast<const uint32_t*>(qb + row0 * D + col + 8) : 0u;
       qa[ks][3] = tv ? *reinterpret_cast<const uint32_t*>(qb + row1 * D + col + 8) : 0u;
+      if constexpr (F16) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) qa[ks][i] = bf16x2_to_f16x2(qa[ks][i]);
+      }
     }
   }
   float acc[D / 8 * 4];
@@ -155,8 +185,8 @@ __global__ void __launch_bounds__(3 * TT * 32 + 32) tpa_verify_fp_kernel(const A
         for (int k2 = 0; k2 < D / 32; ++k2) {
           uint32_t bf[4];
           ldsm_x4(bf, S.bk[buf] + (nt * 8 + (lane & 7)) * LDR + k2 * 32 + (lane >> 3) * 8);
-          mma16816(qB + nt * 4, qa[2 * k2], bf[0], bf[1]);
-          mma16816(qB + nt * 4, qa[2 * k2 + 1], bf[2], bf[3]);
+          mma_t<F16>(qB + nt * 4, qa[2 * k2], bf[0], bf[1]);
+          mma_t<F16>(qB + nt * 4, qa[2 * k2 + 1], bf[2], bf[3]);
         }
       }
       float sc0[NT8], sc1[NT8], ad0[NT8], ad1[NT8];
@@ -166,15 +196,15 @@ __global__ void __launch_bounds__(3 * TT * 32 + 32) tpa_verify_fp_kernel(const A
         float ac0 = 0.f, ac1 = 0.f, d0 = 0.f, d1 = 0.f;
         if (k >= 1 && k <= T) {
           const __nv_bfloat16* Ck = CfK + k * NCOEF;
-          float2 c0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(Ck + g0 * R + rp));
-          float2 c1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(Ck + g1 * R + rp));
+          float2 c0 = ld2f<F16>(Ck + g0 * R + rp);
+          float2 c1 = ld2f<F16>(Ck + g1 * R + rp);
           ac0 = c0.x * qB[nt * 4 + 0] + c0.y * qB[nt * 4 + 1];
           ac1 = c1.x * qB[nt * 4 + 2] + c1.y * qB[nt * 4 + 3];
         }
         if (k <= T - 1) {
           const __nv_bfloat16* Dk = CfK + (k + 1) * NCOEF + 48;
-          float2 e0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(Dk + g0 * R + rp));
-          float2 e1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(Dk + g1 * R + rp));
+          float2 e0 = ld2f<F16>(Dk + g0 * R + rp);
+          float2 e1 = ld2f<F16>(Dk + g1 * R + rp);
           d0 = e0.x * qB[nt * 4 + 0] + e0.y * qB[nt * 4 + 1];
           d1 = e1.x * qB[nt * 4 + 2] + e1.y * qB[nt * 4 + 3];
         }
@@ -235,20 +265,20 @@ __global__ void __launch_bounds__(3 * TT * 32 + 32) tpa_verify_fp_kernel(const A
           if (tokidx < NTOK) {
             if (tokidx >= 1) {
               const __nv_bfloat16* Cv = CfV + tokidx * NCOEF;
-              float2 c0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(Cv + g0 * R + rp));
-              float2 c1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(Cv + g1 * R + rp));
+              float2 c0 = ld2f<F16>(Cv + g0 * R + rp);
+              float2 c1 = ld2f<F16>(Cv + g1 * R + rp);
               v0.x += pa0 * c0.x; v0.y += pa0 * c0.y; v1.x += pa1 * c1.x; v1.y += pa1 * c1.y;
             }
             if (tokidx <= T - 1) {
               const __nv_bfloat16* Dv = CfV + (tokidx + 1) * NCOEF + 48;
-              float2 d0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(Dv + g0 * R + rp));
-              float2 d1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(Dv + g1 * R + rp));
+              float2 d0 = ld2f<F16>(Dv + g0 * R + rp);
+              float2 d1 = ld2f<F16>(Dv + g1 * R + rp);
               v0.x += pb0 * d0.x; v0.y += pb0 * d0.y; v1.x += pb1 * d1.x; v1.y += pb1 * d1.y;
             }
           }
           w[4 * hi + 0] = v0.x; w[4 * hi + 1] = v0.y; w[4 * hi + 2] = v1.x; w[4 * hi + 3] = v1.y;
         }
-        aW[ks][0] = pack_bf16(w[0], w[1]); aW[ks][1] = pack_bf16(w[2], w[3]); aW[ks][2] = pack_bf16(w[4], w[5]); aW[ks][3] = pack_bf16(w[6], w[7]);
+        aW[ks][0] = pack_t<F16>(w[0], w[1]); aW[ks][1] = pack_t<F16>(w[2], w[3]); aW[ks][2] = pack_t<F16>(w[4], w[5]); aW[ks][3] = pack_t<F16>(w[6], w[7]);
       }
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) {
@@ -257,8 +287,8 @@ __global__ void __launch_bounds__(3 * TT * 32 + 32) tpa_verify_fp_kernel(const A
           uint32_t bf[4];
           const int mi = lane >> 3;
           ldsm_x4_t(bf, S.bv[buf] + (ks * 16 + (mi & 1) * 8 + (lane & 7)) * LDR + n2 * 16 + (mi >> 1) * 8);
-          mma16816(acc + (2 * n2) * 4, aW[ks], bf[0], bf[1]);
-          mma16816(acc + (2 * n2 + 1) * 4, aW[ks], bf[2], bf[3]);
+          mma_t<F16>(acc + (2 * n2) * 4, aW[ks], bf[0], bf[1]);
+          mma_t<F16>(acc + (2 * n2 + 1) * 4, aW[ks], bf[2], bf[3]);
         }
       }
     }
@@ -308,6 +338,8 @@ void tpa_factor_verify_fp(torch::Tensor q, torch::Tensor kplane, torch::Tensor v
   TORCH_CHECK(VT >= 1 && VT <= 16, "Olala TPA verify: 1 <= T <= 16");
   TORCH_CHECK(q.dtype() == torch::kBFloat16 && q.stride(1) == 1 && q.size(1) == HQ * D && out.stride(1) == 1);
   TORCH_CHECK(kplane.stride(1) == ROWP && kplane.stride(2) == 1 && vplane.stride(0) == kplane.stride(0));
+  const bool f16 = kplane.dtype() == torch::kHalf;
+  TORCH_CHECK((f16 || kplane.dtype() == torch::kBFloat16) && vplane.dtype() == kplane.dtype(), "factor planes: bf16 or fp16");
   TORCH_CHECK((kplane.stride(0) * 2) % 16 == 0 && (q.stride(0) * 2) % 16 == 0 && reinterpret_cast<uintptr_t>(kplane.data_ptr()) % 16 == 0
               && reinterpret_cast<uintptr_t>(vplane.data_ptr()) % 16 == 0, "16-byte aligned rows");
   TORCH_CHECK(block_table.dtype() == torch::kInt32 && seq_lens.dtype() == torch::kInt32 && qsl.dtype() == torch::kInt32);
@@ -323,14 +355,14 @@ void tpa_factor_verify_fp(torch::Tensor q, torch::Tensor kplane, torch::Tensor v
   const int smem = (int)sizeof(Smem);
   auto stream = c10::cuda::getCurrentCUDAStream();
   auto launch = [&](auto kernel, int TT) {
-    static thread_local bool set[5] = {false, false, false, false, false};
-    if (!set[TT]) { cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem); set[TT] = true; }
+    static thread_local bool set[2][5] = {};
+    if (!set[f16][TT]) { cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem); set[f16][TT] = true; }
     const int ntg = (int)((VT + TT - 1) / TT);
     kernel<<<dim3(ntg, (unsigned)nsplit, nd), 3 * TT * 32 + 32, smem, stream>>>(a);
   };
-  if (VT >= 4) launch(tpa_verify_fp_kernel<4>, 4);
-  else if (VT >= 2) launch(tpa_verify_fp_kernel<2>, 2);
-  else launch(tpa_verify_fp_kernel<1>, 1);
+  if (VT >= 4) { if (f16) launch(tpa_verify_fp_kernel<4, true>, 4); else launch(tpa_verify_fp_kernel<4, false>, 4); }
+  else if (VT >= 2) { if (f16) launch(tpa_verify_fp_kernel<2, true>, 2); else launch(tpa_verify_fp_kernel<2, false>, 2); }
+  else { if (f16) launch(tpa_verify_fp_kernel<1, true>, 1); else launch(tpa_verify_fp_kernel<1, false>, 1); }
 }
 
 int64_t tpa_verify_fp_tokens_per_cta(int64_t VT) { return VT >= 4 ? 4 : VT >= 2 ? 2 : 1; }

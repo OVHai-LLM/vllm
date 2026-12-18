@@ -14,9 +14,12 @@
 // rebuild task is one (key, plane, 8 columns) for the G heads, so each B' value is converted once per CTA.
 //
 // A4500 (sm_86, 99 KB of shared memory per CTA): G = 2 kv heads per CTA at T = 16 (8 consumer warps), 3 stages.
+// Factor planes in bf16 (fp32 rebuild, K / V rounded once to bf16) or fp16 (packed fp16 rebuild, fp16 K / V, q and P:
+// no bf16 -> fp32 conversions, which are half-rate integer instructions on sm_86 / sm_89).
 #include <torch/extension.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cstdint>
 #include <algorithm>
 #include <type_traits>
@@ -66,6 +69,26 @@ __device__ __forceinline__ void mma16816(float* c, const uint32_t* a, uint32_t b
                : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 __device__ __forceinline__ uint32_t pack_bf16(float lo, float hi) { __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi); return *reinterpret_cast<uint32_t*>(&v); }
+// Factor-cache element type: bf16 (F16 = false) or fp16 (F16 = true; K / V tiles, q and P in fp16, fp32 accumulators)
+template <bool F16>
+__device__ __forceinline__ void mma_t(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+  if constexpr (F16) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+  } else {
+    mma16816(c, a, b0, b1);
+  }
+}
+template <bool F16>
+__device__ __forceinline__ uint32_t pack_t(float lo, float hi) {
+  if constexpr (F16) { const __half2 v = __floats2half2_rn(lo, hi); return *reinterpret_cast<const uint32_t*>(&v); }
+  else return pack_bf16(lo, hi);
+}
+// bf16 pair -> fp16 pair (the q operand of the fp16 kernels; exact within the fp16 range)
+__device__ __forceinline__ uint32_t bf16x2_to_f16x2(uint32_t v) {
+  const __half2 h = __floats2half2_rn(__uint_as_float(v << 16), __uint_as_float(v & 0xffff0000u));
+  return *reinterpret_cast<const uint32_t*>(&h);
+}
 __device__ __forceinline__ float bf_lo(uint32_t v) { return __uint_as_float(v << 16); }
 __device__ __forceinline__ float bf_hi(uint32_t v) { return __uint_as_float(v & 0xffff0000u); }
 // tanh within ~2e-7 (absolute) in a few instructions (libdevice tanhf costs ~25 per score)
@@ -82,13 +105,14 @@ struct Args {
   float* po; float* pm; float* pl;                   // split partials (NSPLIT > 1): ((req * HKV + g) * NSPLIT + s) * RPH + row
   float sm_scale, softcap;
   int RPH, NSPLIT, NST, NPW;                         // NPW producer warps (stage j -> producer j % NPW)
+  int MIN_TILES;                                     // > 0: a request uses ceil(tiles / MIN_TILES) <= NSPLIT splits
 };
 
 __host__ __device__ inline int smem_bytes(int G, int NST) { return NST * STAGE + 2 * G * KV_HEAD + 2 * NST * 8; }
 
 // One rebuild task of the 16-key K / V tile: task i = (key i / 32, plane (i / 16) % 2, 8 columns), for the G heads in
 // blocks of HB (a B' value is converted once per block); the key's B' rows and coefficients are in stage st.
-template <int G>
+template <int G, bool F16 = false>
 __device__ __forceinline__ void rebuild_task(const char* __restrict__ smem, int st, int i, int n0, int hg, __nv_bfloat16* kv) {
   constexpr int HB = G % 3 == 0 ? 3 : (G % 2 == 0 ? 2 : 1);
   const int c = (i % (D / 8)) * 8, plane = (i / (D / 8)) % 2, k = i / (2 * (D / 8)), tok = k % SB;
@@ -96,6 +120,40 @@ __device__ __forceinline__ void rebuild_task(const char* __restrict__ smem, int 
   const __nv_bfloat16* sB = reinterpret_cast<const __nv_bfloat16*>(sp) + (size_t)plane * NTOK * R * D;
   const __nv_bfloat16* co = reinterpret_cast<const __nv_bfloat16*>(sp + STAGE_B) + (size_t)(plane * SB + tok) * NCOEF;
   const bool has_prev = n0 + k > 0;
+  if constexpr (F16) {
+    // packed fp16: k = sum_r C B'_t + D B'_{t-1}, two columns per instruction, no conversion; the tile stays fp16
+    const __half* coh = reinterpret_cast<const __half*>(co);
+#pragma unroll
+    for (int h0 = 0; h0 < G; h0 += HB) {
+      __half2 acc[HB][4];
+#pragma unroll
+      for (int h = 0; h < HB; ++h)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) acc[h][e] = __float2half2_rn(0.f);
+#pragma unroll
+      for (int r = 0; r < R; ++r) {
+        const uint4 ub = *reinterpret_cast<const uint4*>(sB + ((size_t)(tok + 1) * R + r) * D + c);
+        const uint4 up = *reinterpret_cast<const uint4*>(sB + ((size_t)tok * R + r) * D + c);
+        const __half2* bw = reinterpret_cast<const __half2*>(&ub);
+        const __half2* pw = reinterpret_cast<const __half2*>(&up);
+        __half2 cr[HB], dr[HB];
+#pragma unroll
+        for (int h = 0; h < HB; ++h) {
+          const int hd = hg * G + h0 + h;
+          cr[h] = __half2half2(coh[hd * R + r]);
+          dr[h] = has_prev ? __half2half2(coh[HKV * R + hd * R + r]) : __float2half2_rn(0.f);
+        }
+#pragma unroll
+        for (int e2 = 0; e2 < 4; ++e2)
+#pragma unroll
+          for (int h = 0; h < HB; ++h) acc[h][e2] = __hfma2(dr[h], pw[e2], __hfma2(cr[h], bw[e2], acc[h][e2]));
+      }
+#pragma unroll
+      for (int h = 0; h < HB; ++h)
+        *reinterpret_cast<uint4*>(kv + ((size_t)((h0 + h) * 2 + plane) * BN + k) * LDR + c) = *reinterpret_cast<const uint4*>(acc[h]);
+    }
+    return;
+  }
 #pragma unroll
   for (int h0 = 0; h0 < G; h0 += HB) {
     float acc[HB][8];
@@ -137,7 +195,7 @@ __device__ __forceinline__ void rebuild_task(const char* __restrict__ smem, int 
 
 // Rebuild the whole tile from stages sa (keys 0..7) and sb (keys 8..15): a warp's 32 tasks share a key, the keys of sa
 // come first and sa is released before sb is awaited; every warp arrives once per stage.
-template <int G>
+template <int G, bool F16>
 __device__ __forceinline__ void rebuild(const char* __restrict__ smem, int sa, int sb, uint64_t* full, uint64_t* empty, unsigned par_a,
                                         unsigned par_b, int n0, int hg, __nv_bfloat16* kv, int t, int nct, int lane) {
   bool a_done = false;
@@ -149,7 +207,7 @@ __device__ __forceinline__ void rebuild(const char* __restrict__ smem, int sa, i
       a_done = true;
       mbar_wait(full + sb, par_b);
     }
-    rebuild_task<G>(smem, i / (2 * (D / 8)) < SB ? sa : sb, i, n0, hg, kv);
+    rebuild_task<G, F16>(smem, i / (2 * (D / 8)) < SB ? sa : sb, i, n0, hg, kv);
   }
   __syncwarp();
   if (lane == 0) {
@@ -163,7 +221,7 @@ __device__ __forceinline__ void rebuild(const char* __restrict__ smem, int sa, i
 // consumers): 255.
 // NT > 0: NT rebuild tasks per thread (consumer warps W = G * RPH / 16 in {2, 4, 8}), interleaved with the attention of
 // the previous tile; NT = 0: generic split, half of the warps rebuilding first, half attending first.
-template <int G, int NT>
+template <int G, int NT, bool F16>
 __global__ void __maxnreg__((NT == 4 || NT == 8) ? 255 : 168) tpa_verify_kernel(const Args a) {
   extern __shared__ __align__(128) char smem[];
   const int RPH = a.RPH, NST = a.NST, wph = RPH / 16, ncw = G * wph, nct = ncw * 32;
@@ -172,9 +230,19 @@ __global__ void __maxnreg__((NT == 4 || NT == 8) ? 255 : 168) tpa_verify_kernel(
   const int q0 = a.qsl[req], qlen = a.qsl[req + 1] - q0, seqlen = a.seql[req];
   if (qlen <= 0) return;
   const int ctx0 = seqlen - qlen;
-  const int chunk = ((seqlen + a.NSPLIT - 1) / a.NSPLIT + BN - 1) / BN * BN;
+  // splits of this request: all NSPLIT, or (multi-wave grids) at least MIN_TILES tiles each, so a short context does
+  // not pay NSPLIT CTA starts / partial write-backs and their combine; its unused splits only mark their partials empty
+  const int act = a.MIN_TILES > 0 ? max(1, min(a.NSPLIT, ((seqlen + BN - 1) / BN + a.MIN_TILES - 1) / a.MIN_TILES)) : a.NSPLIT;
+  const int chunk = ((seqlen + act - 1) / act + BN - 1) / BN * BN;
   const int k_lo = s * chunk, k_hi = min(seqlen, k_lo + chunk);
   const int ntiles = k_hi > k_lo ? (k_hi - k_lo + BN - 1) / BN : 0;
+  if (ntiles == 0 && a.NSPLIT > 1) {
+    for (int i = t; i < G * RPH; i += blockDim.x) {
+      const size_t base = (((size_t)req * HKV + hg * G + i / RPH) * a.NSPLIT + s) * RPH + i % RPH;
+      a.pm[base] = -INFINITY; a.pl[base] = 0.f;
+    }
+    return;
+  }
   const int* btr = a.bt + (size_t)req * a.bt_rs;
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + NST * STAGE + 2 * G * KV_HEAD);
   uint64_t* empty = full + NST;
@@ -236,6 +304,10 @@ __global__ void __maxnreg__((NT == 4 || NT == 8) ? 255 : 168) tpa_verify_kernel(
       qa[ks][1] = v1 ? *reinterpret_cast<const uint32_t*>(q1p + c) : 0u;
       qa[ks][2] = v0 ? *reinterpret_cast<const uint32_t*>(q0p + c + 8) : 0u;
       qa[ks][3] = v1 ? *reinterpret_cast<const uint32_t*>(q1p + c + 8) : 0u;
+      if constexpr (F16) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) qa[ks][i] = bf16x2_to_f16x2(qa[ks][i]);
+      }
     }
   }
   float o[16][4];
@@ -247,7 +319,7 @@ __global__ void __maxnreg__((NT == 4 || NT == 8) ? 255 : 168) tpa_verify_kernel(
   // rebuild tile j into buffer j % 2: wait for its two stages, release them once read
   auto rebuild_tile = [&](int j) {
     const int sa = (2 * j) % NST, sb = (2 * j + 1) % NST;
-    rebuild<G>(smem, sa, sb, full, empty, ((2 * j) / NST) & 1, ((2 * j + 1) / NST) & 1, k_lo + j * BN, hg,
+    rebuild<G, F16>(smem, sa, sb, full, empty, ((2 * j) / NST) & 1, ((2 * j + 1) / NST) & 1, k_lo + j * BN, hg,
                kvbuf + (size_t)(j & 1) * G * (KV_HEAD / 2), t, nct, lane);
   };
   // attend tile j; with REB (interleaved kernels), rebuild tile j + 1 meanwhile: the tasks of its first stage inside the
@@ -268,16 +340,16 @@ __global__ void __maxnreg__((NT == 4 || NT == 8) ? 255 : 168) tpa_verify_kernel(
       for (int nt = 0; nt < 2; ++nt) {
         uint32_t bk[4];
         ldsm_x4(bk, sK + (nt * 8 + (lane & 7)) * LDR + k2 * 32 + (lane >> 3) * 8);
-        mma16816(sc[nt], qa[2 * k2], bk[0], bk[1]);
-        mma16816(sc2[nt], qa[2 * k2 + 1], bk[2], bk[3]);
+        mma_t<F16>(sc[nt], qa[2 * k2], bk[0], bk[1]);
+        mma_t<F16>(sc2[nt], qa[2 * k2 + 1], bk[2], bk[3]);
       }
       if constexpr (REB) {
-        if (k2 < NT / 2) rebuild_task<G>(smem, ra, t + k2 * nct, nr0, hg, kvd);
+        if (k2 < NT / 2) rebuild_task<G, F16>(smem, ra, t + k2 * nct, nr0, hg, kvd);
       }
     }
     if constexpr (REB) {
 #pragma unroll
-      for (int q = 4; q < NT / 2; ++q) rebuild_task<G>(smem, ra, t + q * nct, nr0, hg, kvd);
+      for (int q = 4; q < NT / 2; ++q) rebuild_task<G, F16>(smem, ra, t + q * nct, nr0, hg, kvd);
       __syncwarp();
       if (lane == 0) mbar_arrive(empty + ra);
     }
@@ -329,17 +401,17 @@ __global__ void __maxnreg__((NT == 4 || NT == 8) ? 255 : 168) tpa_verify_kernel(
       for (int i = 0; i < 16; ++i) { o[i][0] *= scale[0]; o[i][1] *= scale[0]; o[i][2] *= scale[1]; o[i][3] *= scale[1]; }
     }
     // A of m16n8k16 (rows g / g + 8, keys 2qd.. and 8 + 2qd..) straight from the score fragments
-    const uint32_t pa[4] = {pack_bf16(p[0][0], p[0][1]), pack_bf16(p[0][2], p[0][3]), pack_bf16(p[1][0], p[1][1]), pack_bf16(p[1][2], p[1][3])};
+    const uint32_t pa[4] = {pack_t<F16>(p[0][0], p[0][1]), pack_t<F16>(p[0][2], p[0][3]), pack_t<F16>(p[1][0], p[1][1]), pack_t<F16>(p[1][2], p[1][3])};
     const int mi = lane >> 3;
     if constexpr (REB) mbar_wait(full + rbs, ((2 * jr + 1) / NST) & 1);
 #pragma unroll
     for (int n2 = 0; n2 < D / 16; ++n2) {
       uint32_t bv[4];
       ldsm_x4_t(bv, sV + ((mi & 1) * 8 + (lane & 7)) * LDR + n2 * 16 + (mi >> 1) * 8);
-      mma16816(o[2 * n2], pa, bv[0], bv[1]);
-      mma16816(o[2 * n2 + 1], pa, bv[2], bv[3]);
+      mma_t<F16>(o[2 * n2], pa, bv[0], bv[1]);
+      mma_t<F16>(o[2 * n2 + 1], pa, bv[2], bv[3]);
       if constexpr (REB) {
-        if (n2 < NT / 2) rebuild_task<G>(smem, rbs, t + (NT / 2 + n2) * nct, nr0, hg, kvd);
+        if (n2 < NT / 2) rebuild_task<G, F16>(smem, rbs, t + (NT / 2 + n2) * nct, nr0, hg, kvd);
       }
     }
     if constexpr (REB) {
@@ -410,31 +482,34 @@ int64_t verify_heads_per_cta(int64_t T) { return config(T).first; }
 
 // launch(kernel) for G heads and W consumer warps: the interleaved kernel (NT = 512 / 32 W tasks per thread) when W in
 // {2, 4, 8}, else the generic one
-template <class F> static void with_kernel(int G, int W, F&& launch) {
+template <bool F16, class F> static void with_kernel(int G, int W, F&& launch) {
   const int NT = (W == 2 || W == 4 || W == 8) ? 16 / W : 0;
   switch (G * 100 + NT) {
-    case 108: launch(tpa_verify_kernel<1, 8>); break;
-    case 104: launch(tpa_verify_kernel<1, 4>); break;
-    case 208: launch(tpa_verify_kernel<2, 8>); break;
-    case 204: launch(tpa_verify_kernel<2, 4>); break;
-    case 202: launch(tpa_verify_kernel<2, 2>); break;
-    case 404: launch(tpa_verify_kernel<4, 4>); break;
-    case 402: launch(tpa_verify_kernel<4, 2>); break;
-    case 100: launch(tpa_verify_kernel<1, 0>); break;
-    case 200: launch(tpa_verify_kernel<2, 0>); break;
-    case 300: launch(tpa_verify_kernel<3, 0>); break;
-    case 400: launch(tpa_verify_kernel<4, 0>); break;
-    default: launch(tpa_verify_kernel<6, 0>); break;
+    case 108: launch(tpa_verify_kernel<1, 8, F16>); break;
+    case 104: launch(tpa_verify_kernel<1, 4, F16>); break;
+    case 208: launch(tpa_verify_kernel<2, 8, F16>); break;
+    case 204: launch(tpa_verify_kernel<2, 4, F16>); break;
+    case 202: launch(tpa_verify_kernel<2, 2, F16>); break;
+    case 404: launch(tpa_verify_kernel<4, 4, F16>); break;
+    case 402: launch(tpa_verify_kernel<4, 2, F16>); break;
+    case 100: launch(tpa_verify_kernel<1, 0, F16>); break;
+    case 200: launch(tpa_verify_kernel<2, 0, F16>); break;
+    case 300: launch(tpa_verify_kernel<3, 0, F16>); break;
+    case 400: launch(tpa_verify_kernel<4, 0, F16>); break;
+    default: launch(tpa_verify_kernel<6, 0, F16>); break;
   }
 }
 
 void tpa_factor_verify(torch::Tensor q, torch::Tensor kplane, torch::Tensor vplane, torch::Tensor block_table,
                        torch::Tensor seq_lens, torch::Tensor qsl, torch::Tensor out, torch::Tensor po, torch::Tensor pm,
-                       torch::Tensor pl, int64_t T, int64_t nsplit, double sm_scale, double softcap, int64_t block_size) {
+                       torch::Tensor pl, int64_t T, int64_t nsplit, double sm_scale, double softcap, int64_t block_size,
+                       int64_t min_tiles) {
   const int nd = qsl.size(0) - 1;
   TORCH_CHECK(T >= 1 && T <= 16, "Olala TPA verify: 1 <= T <= 16");
   TORCH_CHECK(q.dtype() == torch::kBFloat16 && q.stride(1) == 1 && q.size(1) == HQ * D && out.stride(1) == 1, "q / out: (N, 48 * 128) bf16 rows");
   TORCH_CHECK(kplane.stride(1) == ROWP && kplane.stride(2) == 1 && vplane.stride(0) == kplane.stride(0), "factor planes: (blocks, BS, 608)");
+  const bool f16 = kplane.dtype() == torch::kHalf;
+  TORCH_CHECK((f16 || kplane.dtype() == torch::kBFloat16) && vplane.dtype() == kplane.dtype(), "factor planes: bf16 or fp16");
   TORCH_CHECK((kplane.stride(0) * 2) % 16 == 0 && (q.stride(0) * 2) % 16 == 0, "16-byte aligned rows");
   TORCH_CHECK(block_table.dtype() == torch::kInt32 && seq_lens.dtype() == torch::kInt32 && qsl.dtype() == torch::kInt32);
   if (nd == 0) return;
@@ -447,17 +522,19 @@ void tpa_factor_verify(torch::Tensor q, torch::Tensor kplane, torch::Tensor vpla
   a.out = reinterpret_cast<__nv_bfloat16*>(out.data_ptr()); a.out_rs = out.stride(0);
   a.po = po.data_ptr<float>(); a.pm = pm.data_ptr<float>(); a.pl = pl.data_ptr<float>();
   a.sm_scale = (float)sm_scale; a.softcap = (float)softcap;
-  a.RPH = (int)((4 * T + 15) / 16 * 16); a.NSPLIT = (int)nsplit; a.NST = NST;
+  a.RPH = (int)((4 * T + 15) / 16 * 16); a.NSPLIT = (int)nsplit; a.NST = NST; a.MIN_TILES = (int)min_tiles;
   const int W = G * (a.RPH / 16);
   // two producer warps (one cp.async stream does not keep up with the consumers) when the CTA stays within 12 warps
   a.NPW = W + 2 <= 12 ? 2 : 1;
   const int threads = (W + a.NPW) * 32, smem = smem_bytes(G, NST);
   auto stream = c10::cuda::getCurrentCUDAStream();
   const dim3 grid(HKV / G, (unsigned)nsplit, nd);
-  with_kernel(G, W, [&](auto kernel) {
+  auto launch = [&](auto kernel) {
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
     kernel<<<grid, threads, smem, stream>>>(a);
-  });
+  };
+  if (f16) with_kernel<true>(G, W, launch);
+  else with_kernel<false>(G, W, launch);
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {

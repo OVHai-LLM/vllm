@@ -17,6 +17,7 @@ import torch
 
 from vllm.model_executor.layers.mamba.olala import fa4_softcap
 from vllm.triton_utils import tl, triton
+from vllm.model_executor.layers.mamba.olala.tpa_factor import plane_cast
 
 # OLALA_TPA_Q_FP32=1: the attention q pre-processing as the Megatron trainer computes it -- one rounding after the
 # zero-centered RMSNorm (TENorm: x * inv * (1 + w) in fp32), the scalable-softmax factor scaler * log(pos) kept in
@@ -82,8 +83,8 @@ def _tpa_rows_kernel(
     # B rows: [R, D] contiguous
     rd = rr[:, None] * D + d[None, :]
     bk = tl.load(Bk_ptr + t64 * rs + rd).to(tl.float32)
-    tl.store(kbase + rd, (bk * kw[None, :]).to(kplane_ptr.dtype.element_ty))
-    tl.store(vbase + rd, tl.load(Bv_ptr + t64 * rs + rd).to(vplane_ptr.dtype.element_ty))
+    tl.store(kbase + rd, plane_cast(bk * kw[None, :], kplane_ptr))
+    tl.store(vbase + rd, plane_cast(tl.load(Bv_ptr + t64 * rs + rd), vplane_ptr))
     # A coefficients: [H, R] tiles, contiguous h * R + r
     hr = hh[:, None] * R + rr[None, :]
     m2 = hm[:, None]
@@ -92,13 +93,13 @@ def _tpa_rows_kernel(
     Ap = tl.where(seed, tl.load(akpool_ptr + pslot * s_akp + hr, mask=m2 & hinit, other=0.0).to(tl.bfloat16).to(tl.float32), Ap)
     scale = ((1.0 - a_k) / R * inv)[:, None]
     dscale = (a_k / R * inv)[:, None]
-    tl.store(kbase + R * D + hr, (A * scale).to(kplane_ptr.dtype.element_ty), mask=m2)
-    tl.store(kbase + R * D + H * R + hr, (Ap * dscale).to(kplane_ptr.dtype.element_ty), mask=m2)
+    tl.store(kbase + R * D + hr, plane_cast(A * scale, kplane_ptr), mask=m2)
+    tl.store(kbase + R * D + H * R + hr, plane_cast(Ap * dscale, kplane_ptr), mask=m2)
     V = tl.load(Av_ptr + t64 * rs + hr, mask=m2, other=0.0).to(tl.float32)
     Vp = tl.load(Av_ptr + p64 * rs + hr, mask=m2 & inb, other=0.0).to(tl.float32)
     Vp = tl.where(seed, tl.load(avpool_ptr + pslot * s_avp + hr, mask=m2 & hinit, other=0.0).to(tl.bfloat16).to(tl.float32), Vp)
-    tl.store(vbase + R * D + hr, (V * ((1.0 - a_v) / R)[:, None]).to(vplane_ptr.dtype.element_ty), mask=m2)
-    tl.store(vbase + R * D + H * R + hr, (Vp * (a_v / R)[:, None]).to(vplane_ptr.dtype.element_ty), mask=m2)
+    tl.store(vbase + R * D + hr, plane_cast(V * ((1.0 - a_v) / R)[:, None], vplane_ptr), mask=m2)
+    tl.store(vbase + R * D + H * R + hr, plane_cast(Vp * (a_v / R)[:, None], vplane_ptr), mask=m2)
 
 
 @triton.jit

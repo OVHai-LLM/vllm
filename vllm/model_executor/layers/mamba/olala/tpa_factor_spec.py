@@ -36,6 +36,7 @@ from functools import lru_cache
 import torch
 
 from vllm.model_executor.layers.mamba.olala.tpa_factor import _TPA_Q_FP32 as _TPA_Q_FP32_DEC
+from vllm.model_executor.layers.mamba.olala.tpa_factor import plane_cast
 from vllm.model_executor.layers.mamba.olala.tpa_prefill import _tpa_q_block, tpa_prefill_q
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, tldevice, triton
@@ -104,8 +105,8 @@ def _spec_rows_kernel(
     vbase = vplane_ptr + (slot // block_size) * bstride + (slot % block_size) * (R * D + 2 * H * R)
     rd = rr[:, None] * D + d[None, :]
     bk = tl.load(Bk_ptr + t64 * rs + rd).to(tl.float32)
-    tl.store(kbase + rd, (bk * kw[None, :]).to(kplane_ptr.dtype.element_ty))
-    tl.store(vbase + rd, tl.load(Bv_ptr + t64 * rs + rd).to(vplane_ptr.dtype.element_ty))
+    tl.store(kbase + rd, plane_cast(bk * kw[None, :], kplane_ptr))
+    tl.store(vbase + rd, plane_cast(tl.load(Bv_ptr + t64 * rs + rd), vplane_ptr))
     hr = hh[:, None] * R + rr[None, :]
     m2 = hm[:, None]
     A = tl.load(Ak_ptr + t64 * rs + hr, mask=m2, other=0.0).to(tl.float32)
@@ -114,14 +115,14 @@ def _spec_rows_kernel(
                   .to(tl.float32), Ap)
     scale = ((1.0 - a_k) / R * inv)[:, None]
     dscale = (a_k / R * inv)[:, None]
-    tl.store(kbase + R * D + hr, (A * scale).to(kplane_ptr.dtype.element_ty), mask=m2)
-    tl.store(kbase + R * D + H * R + hr, (Ap * dscale).to(kplane_ptr.dtype.element_ty), mask=m2)
+    tl.store(kbase + R * D + hr, plane_cast(A * scale, kplane_ptr), mask=m2)
+    tl.store(kbase + R * D + H * R + hr, plane_cast(Ap * dscale, kplane_ptr), mask=m2)
     V = tl.load(Av_ptr + t64 * rs + hr, mask=m2, other=0.0).to(tl.float32)
     Vp = tl.load(Av_ptr + p64 * rs + hr, mask=m2 & inb, other=0.0).to(tl.float32)
     Vp = tl.where(seed, tl.load(avpool_ptr + sl * b0 + e0 * b1 + hr, mask=m2 & seed, other=0.0).to(tl.bfloat16)
                   .to(tl.float32), Vp)
-    tl.store(vbase + R * D + hr, (V * ((1.0 - a_v) / R)[:, None]).to(vplane_ptr.dtype.element_ty), mask=m2)
-    tl.store(vbase + R * D + H * R + hr, (Vp * (a_v / R)[:, None]).to(vplane_ptr.dtype.element_ty), mask=m2)
+    tl.store(vbase + R * D + hr, plane_cast(V * ((1.0 - a_v) / R)[:, None], vplane_ptr), mask=m2)
+    tl.store(vbase + R * D + H * R + hr, plane_cast(Vp * (a_v / R)[:, None], vplane_ptr), mask=m2)
 
 
 @triton.jit
@@ -277,16 +278,16 @@ def _spec_glue_kernel(
         kw = (kw_raw.to(tl.float32) + 1.0).to(tl.bfloat16).to(tl.float32)
         kbase = kplane_ptr + (slot // block_size) * bstride + (slot % block_size) * (R * D + 2 * H * R)
         vbase = vplane_ptr + (slot // block_size) * bstride + (slot % block_size) * (R * D + 2 * H * R)
-        tl.store(kbase + rd, (bk_raw.to(tl.float32) * kw[None, :]).to(kplane_ptr.dtype.element_ty))
-        tl.store(vbase + rd, bv_raw.to(tl.float32).to(vplane_ptr.dtype.element_ty))
+        tl.store(kbase + rd, plane_cast(bk_raw.to(tl.float32) * kw[None, :], kplane_ptr))
+        tl.store(vbase + rd, plane_cast(bv_raw.to(tl.float32), vplane_ptr))
         A = A_raw.to(tl.float32)
         scale = ((1.0 - a_k) / R * inv)[:, None]
         dscale = (a_k / R * inv)[:, None]
-        tl.store(kbase + R * D + hr, (A * scale).to(kplane_ptr.dtype.element_ty), mask=m2)
-        tl.store(kbase + R * D + H * R + hr, (Ap * dscale).to(kplane_ptr.dtype.element_ty), mask=m2)
+        tl.store(kbase + R * D + hr, plane_cast(A * scale, kplane_ptr), mask=m2)
+        tl.store(kbase + R * D + H * R + hr, plane_cast(Ap * dscale, kplane_ptr), mask=m2)
         V = V_raw.to(tl.float32)
-        tl.store(vbase + R * D + hr, (V * ((1.0 - a_v) / R)[:, None]).to(vplane_ptr.dtype.element_ty), mask=m2)
-        tl.store(vbase + R * D + H * R + hr, (Vp * (a_v / R)[:, None]).to(vplane_ptr.dtype.element_ty), mask=m2)
+        tl.store(vbase + R * D + hr, plane_cast(V * ((1.0 - a_v) / R)[:, None], vplane_ptr), mask=m2)
+        tl.store(vbase + R * D + H * R + hr, plane_cast(Vp * (a_v / R)[:, None], vplane_ptr), mask=m2)
     # ---- the seed entry (first token only), once every seed read of this CTA is done
     if seed & (sl >= 0) & (e0 < t_end - t0):
         tl.debug_barrier()
@@ -403,20 +404,20 @@ def _spec_glue_dec_kernel(
     cv = av_cur * ((1.0 - a_v) / R)
     dv = av_prev * (a_v / R)
     m_r = valid & (offr >= 0)
-    tl.store(kplane_ptr + crow + OFF_C_ + h * R + offr, ck.to(kplane_ptr.dtype.element_ty), mask=m_r)
-    tl.store(kplane_ptr + crow + OFF_D_ + h * R + offr, dk.to(kplane_ptr.dtype.element_ty), mask=m_r)
-    tl.store(vplane_ptr + crow + OFF_C_ + h * R + offr, cv.to(vplane_ptr.dtype.element_ty), mask=m_r)
-    tl.store(vplane_ptr + crow + OFF_D_ + h * R + offr, dv.to(vplane_ptr.dtype.element_ty), mask=m_r)
+    tl.store(kplane_ptr + crow + OFF_C_ + h * R + offr, plane_cast(ck, kplane_ptr), mask=m_r)
+    tl.store(kplane_ptr + crow + OFF_D_ + h * R + offr, plane_cast(dk, kplane_ptr), mask=m_r)
+    tl.store(vplane_ptr + crow + OFF_C_ + h * R + offr, plane_cast(cv, vplane_ptr), mask=m_r)
+    tl.store(vplane_ptr + crow + OFF_D_ + h * R + offr, plane_cast(dv, vplane_ptr), mask=m_r)
 
     # ---- factor rows: heads 0..R-1 write Bk' row h (norm gain folded), heads R..2R-1 write Bv row h-R
     kw = (1.0 + tl.load(kw_ptr + offs).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
     if h < R:
         b = tl.load(bk_ptr + n * sb_n + h * D + offs).to(tl.float32)
-        tl.store(kplane_ptr + crow + h * D + offs, (b * kw).to(kplane_ptr.dtype.element_ty), mask=valid & (offs >= 0))
+        tl.store(kplane_ptr + crow + h * D + offs, plane_cast(b * kw, kplane_ptr), mask=valid & (offs >= 0))
     elif h < 2 * R:
         hr = h - R
         b = tl.load(bv_ptr + n * sb_n + hr * D + offs)
-        tl.store(vplane_ptr + crow + hr * D + offs, b.to(vplane_ptr.dtype.element_ty), mask=valid & (offs >= 0))
+        tl.store(vplane_ptr + crow + hr * D + offs, plane_cast(b, vplane_ptr), mask=valid & (offs >= 0))
 
     # ---- q heads of this kv group: norm + scalable-softmax scale (eager rounding points)
     qw = (1.0 + tl.load(qw_ptr + offs).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
@@ -543,7 +544,7 @@ def _recon_tile(plane_ptr, row, rowp, okp, okprev, g, d,
         c = tl.load(plane_ptr + row + OFF_C + g * R + r, mask=okp, other=0.0).to(tl.float32)
         dc = tl.load(plane_ptr + row + OFF_D + g * R + r, mask=okp, other=0.0).to(tl.float32)
         acc += c[:, None] * b + dc[:, None] * bp
-    return acc.to(tl.bfloat16)
+    return acc.to(plane_ptr.dtype.element_ty)
 
 
 @triton.jit
@@ -570,8 +571,9 @@ def _spec_attn_kernel(
     rmask = t < qlen
     d = tl.arange(0, D)
     ctx0 = seqlen - qlen
+    # the attention products in the factor planes' dtype (bf16, or fp16 with an fp16 cache)
     q = tl.load(q_ptr + (q0 + t).to(tl.int64)[:, None] * s_q + hq[:, None] * D + d[None, :],
-                mask=rmask[:, None], other=0.0)
+                mask=rmask[:, None], other=0.0).to(kplane_ptr.dtype.element_ty)
     chunk = tl.cdiv(tl.cdiv(seqlen, NSPLIT), BN) * BN
     k_lo = s * chunk
     k_hi = tl.minimum(seqlen, k_lo + chunk)
@@ -603,7 +605,7 @@ def _spec_attn_kernel(
         alpha = tl.exp(m_i - m_safe)
         l_i = l_i * alpha + tl.sum(p, axis=1)
         v = _recon_tile(vplane_ptr, row, rowp, okp, okprev, g, d, R, D, OFF_C, OFF_D)
-        acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v)
+        acc = acc * alpha[:, None] + tl.dot(p.to(vplane_ptr.dtype.element_ty), v)
         m_i = m_new
     if NSPLIT == 1:
         o = acc / tl.where(l_i > 0.0, l_i, 1.0)[:, None]
@@ -635,7 +637,9 @@ def _spec_combine_kernel(
     ls = tl.load(pl_ptr + (base + sp) * M + m)
     mx = tl.max(ms, axis=0)
     w = tl.where(ms == float("-inf"), 0.0, tl.exp(ms - mx))
-    o = tl.sum(tl.load(po_ptr + ((base + sp) * M + m)[:, None] * D + d[None, :]) * w[:, None], axis=0)
+    # empty splits (m = -inf: no key, or a split the kernel left unused) are not read
+    o = tl.sum(tl.load(po_ptr + ((base + sp) * M + m)[:, None] * D + d[None, :],
+                       mask=(ms != float("-inf"))[:, None], other=0.0) * w[:, None], axis=0)
     den = tl.sum(ls * w, axis=0)
     o = o / tl.where(den > 0.0, den, 1.0)
     tl.store(out_ptr + (q0 + t).to(tl.int64) * s_out + (g * GQ + m % GQ) * D + d, o.to(out_ptr.dtype.element_ty))
@@ -650,7 +654,9 @@ def _combine_row(po_ptr, pm_ptr, pl_ptr, base, m, M: tl.constexpr, NSPLIT: tl.co
     ls = tl.load(pl_ptr + (base + sp) * M + m)
     mx = tl.max(ms, axis=0)
     w = tl.where(ms == float("-inf"), 0.0, tl.exp(ms - mx))
-    o = tl.sum(tl.load(po_ptr + ((base + sp) * M + m)[:, None] * D + d[None, :]) * w[:, None], axis=0)
+    # empty splits (m = -inf: no key, or a split the kernel left unused) are not read
+    o = tl.sum(tl.load(po_ptr + ((base + sp) * M + m)[:, None] * D + d[None, :],
+                       mask=(ms != float("-inf"))[:, None], other=0.0) * w[:, None], axis=0)
     den = tl.sum(ls * w, axis=0)
     o = o / tl.where(den > 0.0, den, 1.0)
     return o.to(tl.bfloat16).to(tl.float32)
@@ -854,6 +860,12 @@ def _use_cuda(q, hkv, gq, rank, head_dim, max_qlen) -> bool:
             and _sm80_plus(_dev_index(q)))
 
 
+# 16-key tiles per split at least when the grid takes several waves (one CTA per SM): each split costs a CTA start
+# and the write-back of its partials (~3 tiles) and their combine, so a short context uses fewer of the NSPLIT
+# splits (per request, from its own length: mixed batches keep the splits of their long requests)
+_MIN_SPLIT_TILES = int(os.environ.get("OLALA_TPA_SPEC_MIN_SPLIT_TILES", "32"))
+
+
 def _wave_splits(ctas_per_split: int, num_sms: int, max_splits: int = 32) -> int:
     """Power-of-two split count minimizing the wave-quantized time ceil(C s / SMs) / s (one CTA per SM),
     the smaller count on near ties (less combine work)."""
@@ -880,8 +892,9 @@ def _cuda_attention(q, kplane, vplane, block_table, seq_lens, qsl, max_qlen, sm_
         po, pm, pl = _partials(nd, hkv, nsplit, rph, head_dim, q.device)
     else:
         po = pm = pl = torch.empty(0, dtype=torch.float32, device=q.device)
+    multi_wave = nd * (hkv // _heads_per_cta(max_qlen)) * nsplit > _num_sms(_dev_index(q))
     ext.verify(q, kplane, vplane, _i32(block_table), _i32(seq_lens), qs, out, po, pm, pl, max_qlen, nsplit,
-               float(sm_scale), float(softcap), int(block_size))
+               float(sm_scale), float(softcap), int(block_size), _MIN_SPLIT_TILES if multi_wave else 0)
     if nsplit > 1:
         return _combine(po, pm, pl, qs, out, nd, hkv, gq, head_dim, rph, nsplit, max_qlen, diff)
     return False

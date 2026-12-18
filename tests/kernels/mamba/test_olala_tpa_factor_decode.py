@@ -17,11 +17,11 @@ HQ, HKV, R, D, ROWP = tf.HQ, tf.HKV, tf.RANK, tf.HEAD_DIM, tf.ROWP
 GQ = HQ // HKV
 
 
-def _make_cache(seq_lens, block_size, gen):
+def _make_cache(seq_lens, block_size, gen, dtype=torch.bfloat16):
     """Random factor planes in a shuffled paged layout + their dense K/V."""
     nblk = [-(-s // block_size) for s in seq_lens]
     total = sum(nblk) + 3
-    kplane = torch.zeros(total, block_size, ROWP, dtype=torch.bfloat16, device="cuda")
+    kplane = torch.zeros(total, block_size, ROWP, dtype=dtype, device="cuda")
     vplane = torch.zeros_like(kplane)
     perm = torch.randperm(total, generator=gen, device="cpu").tolist()
     bt = torch.zeros(len(seq_lens), max(nblk), dtype=torch.int32)
@@ -35,7 +35,7 @@ def _make_cache(seq_lens, block_size, gen):
         for plane in (kplane, vplane):
             rows = torch.randn(s, ROWP, generator=gen, device="cpu") * 0.5
             rows[:, tf.OFF_C :] *= 0.5
-            rows = rows.bfloat16().cuda()
+            rows = rows.to(dtype).cuda()
             for t in range(0, s, block_size):
                 plane[ids[t // block_size], : min(block_size, s - t)] = rows[t : t + block_size]
             Bf = rows[:, : R * D].float().view(s, R, D)
@@ -72,11 +72,14 @@ def _split(seq_lens, nsplit):
     [([1], 26, 1), ([5, 13, 14], 26, 2), ([300, 7, 1000], 52, 4), ([2100], 650, 16), ([64, 999], 13, 8)],
 )
 @pytest.mark.parametrize("softcap", [0.0, 150.0])
-def test_factor_decode_matches_dense(seq_lens, block_size, nsplit, softcap):
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_factor_decode_matches_dense(seq_lens, block_size, nsplit, softcap, dtype):
     if not tf.factor_cache_enabled():
         pytest.skip("factor kernel unavailable (JIT build failed)")
+    if dtype == torch.float16 and torch.cuda.get_device_capability()[0] != 8:
+        pytest.skip("the fp16 factor cache has sm_8x kernels only")
     gen = torch.Generator().manual_seed(sum(seq_lens) + block_size)
-    kplane, vplane, bt, dense = _make_cache(seq_lens, block_size, gen)
+    kplane, vplane, bt, dense = _make_cache(seq_lens, block_size, gen, dtype)
     q = (torch.randn(len(seq_lens), HQ * D, generator=gen) * 0.5).bfloat16().cuda()
     scale = D**-0.5 * 4
     sl = torch.tensor(seq_lens, dtype=torch.int32, device="cuda")

@@ -758,10 +758,11 @@ class OlalaDiffTPAAttention(PluggableLayer):
             )
         bt_rows = md.block_table[bt0 : bt0 + nreq]
         if os.environ.get("OLALA_TPA_RECON_TORCH") == "1":  # reference path (A/B checks)
-            k_all = reconstruct_dense_batched(kplane, bt_rows, lengths)
-            v_all = reconstruct_dense_batched(vplane, bt_rows, lengths)
+            k_all = reconstruct_dense_batched(kplane, bt_rows, lengths, q.dtype)
+            v_all = reconstruct_dense_batched(vplane, bt_rows, lengths, q.dtype)
         else:
-            k_all, v_all = reconstruct_dense_kv(kplane, vplane, bt_rows, lengths)
+            # the attention runs in the activations' dtype whatever the factor cache's (fp16 / bf16)
+            k_all, v_all = reconstruct_dense_kv(kplane, vplane, bt_rows, lengths, q.dtype)
         out = tpa_varlen_attention(
             q, k_all, v_all, cu_q_dev, cu_k_dev,
             max(qsl[r + 1] - qsl[r] for r in range(nreq)), max(lengths),

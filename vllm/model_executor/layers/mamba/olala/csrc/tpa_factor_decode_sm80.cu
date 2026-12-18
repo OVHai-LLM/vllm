@@ -13,6 +13,7 @@
 #include <torch/extension.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
 #include <cstdint>
@@ -63,6 +64,31 @@ __device__ __forceinline__ uint32_t pack_bf16(float lo, float hi) {
   return *reinterpret_cast<uint32_t*>(&v);
 }
 
+// Factor-cache element type: bf16 (F16 = false) or fp16 (F16 = true: fp16 factor operands, q converted once)
+template <bool F16>
+__device__ __forceinline__ void mma_t(float* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
+  if constexpr (F16) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+  } else {
+    mma16816(d, a, b0, b1);
+  }
+}
+template <bool F16>
+__device__ __forceinline__ uint32_t pack_t(float lo, float hi) {
+  if constexpr (F16) { const __half2 v = __floats2half2_rn(lo, hi); return *reinterpret_cast<const uint32_t*>(&v); }
+  else return pack_bf16(lo, hi);
+}
+template <bool F16>
+__device__ __forceinline__ float2 ld2f(const __nv_bfloat16* p) {   // two consecutive factor values as floats
+  if constexpr (F16) return __half22float2(*reinterpret_cast<const __half2*>(p));
+  else return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(p));
+}
+__device__ __forceinline__ uint32_t bf16x2_to_f16x2(uint32_t v) {   // q operand of the fp16 kernels (exact in range)
+  const __half2 h = __floats2half2_rn(__uint_as_float(v << 16), __uint_as_float(v & 0xffff0000u));
+  return *reinterpret_cast<const uint32_t*>(&h);
+}
+
 // Tile of tokens t0 .. t0+6 (and the halo t0-1 if `halo`) into buffer `buf`, issued by the producer warp; tokens
 // outside [0, stop) are zero-filled without reading memory (stop = end of this split: later tokens belong to the next
 // split). Lane j < NTOK resolves token t0-1+j's row through the block table once; the copies of each token then only
@@ -92,6 +118,7 @@ __device__ __forceinline__ void load_tile(Smem& S, int buf, const __nv_bfloat16*
   }
 }
 
+template <bool F16>
 __global__ void __launch_bounds__(THREADS)
 tpa_factor_decode_sm80_kernel(const __nv_bfloat16* __restrict__ kpl, const __nv_bfloat16* __restrict__ vpl, long long bstride,
                               const __nv_bfloat16* __restrict__ q, const int* __restrict__ bt, int bt_stride, const int* __restrict__ seqlens,
@@ -137,6 +164,10 @@ tpa_factor_decode_sm80_kernel(const __nv_bfloat16* __restrict__ kpl, const __nv_
       qa[ks][1] = *reinterpret_cast<const uint32_t*>(qb + row1 * D + col);
       qa[ks][2] = *reinterpret_cast<const uint32_t*>(qb + row0 * D + col + 8);
       qa[ks][3] = *reinterpret_cast<const uint32_t*>(qb + row1 * D + col + 8);
+      if constexpr (F16) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) qa[ks][i] = bf16x2_to_f16x2(qa[ks][i]);
+      }
     }
   }
   if constexpr (KROWS > NCOL) {   // zero padding rows of W Bv's k (none with 7-token tiles)
@@ -166,8 +197,8 @@ tpa_factor_decode_sm80_kernel(const __nv_bfloat16* __restrict__ kpl, const __nv_
       for (int k2 = 0; k2 < D / 32; ++k2) {
         uint32_t bf[4];
         ldsm_x4(bf, S.bk[buf] + (nt * 8 + (lane & 7)) * LDR + k2 * 32 + (lane >> 3) * 8);
-        mma16816(qB + nt * 4, qa[2 * k2], bf[0], bf[1]);
-        mma16816(qB + nt * 4, qa[2 * k2 + 1], bf[2], bf[3]);
+        mma_t<F16>(qB + nt * 4, qa[2 * k2], bf[0], bf[1]);
+        mma_t<F16>(qB + nt * 4, qa[2 * k2 + 1], bf[2], bf[3]);
       }
     }
 
@@ -179,15 +210,15 @@ tpa_factor_decode_sm80_kernel(const __nv_bfloat16* __restrict__ kpl, const __nv_
       float ac0 = 0.f, ac1 = 0.f, d0 = 0.f, d1 = 0.f;
       if (k >= 1 && k <= T) {
         const __nv_bfloat16* Ck = CfK + k * NCOEF;
-        float2 c0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(Ck + g0 * R + rp));
-        float2 c1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(Ck + g1 * R + rp));
+        float2 c0 = ld2f<F16>(Ck + g0 * R + rp);
+        float2 c1 = ld2f<F16>(Ck + g1 * R + rp);
         ac0 = c0.x * qB[nt * 4 + 0] + c0.y * qB[nt * 4 + 1];
         ac1 = c1.x * qB[nt * 4 + 2] + c1.y * qB[nt * 4 + 3];
       }
       if (k <= T - 1) {
         const __nv_bfloat16* Dk = CfK + (k + 1) * NCOEF + 48;
-        float2 e0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(Dk + g0 * R + rp));
-        float2 e1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(Dk + g1 * R + rp));
+        float2 e0 = ld2f<F16>(Dk + g0 * R + rp);
+        float2 e1 = ld2f<F16>(Dk + g1 * R + rp);
         d0 = e0.x * qB[nt * 4 + 0] + e0.y * qB[nt * 4 + 1];
         d1 = e1.x * qB[nt * 4 + 2] + e1.y * qB[nt * 4 + 3];
       }
@@ -251,20 +282,20 @@ tpa_factor_decode_sm80_kernel(const __nv_bfloat16* __restrict__ kpl, const __nv_
         if (tokidx < NTOK) {
           if (tokidx >= 1) {
             const __nv_bfloat16* Cv = CfV + tokidx * NCOEF;
-            float2 c0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(Cv + g0 * R + rp));
-            float2 c1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(Cv + g1 * R + rp));
+            float2 c0 = ld2f<F16>(Cv + g0 * R + rp);
+            float2 c1 = ld2f<F16>(Cv + g1 * R + rp);
             v0.x += pa0 * c0.x; v0.y += pa0 * c0.y; v1.x += pa1 * c1.x; v1.y += pa1 * c1.y;
           }
           if (tokidx <= T - 1) {
             const __nv_bfloat16* Dv = CfV + (tokidx + 1) * NCOEF + 48;
-            float2 d0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(Dv + g0 * R + rp));
-            float2 d1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(Dv + g1 * R + rp));
+            float2 d0 = ld2f<F16>(Dv + g0 * R + rp);
+            float2 d1 = ld2f<F16>(Dv + g1 * R + rp);
             v0.x += pb0 * d0.x; v0.y += pb0 * d0.y; v1.x += pb1 * d1.x; v1.y += pb1 * d1.y;
           }
         }
         w[4 * hi + 0] = v0.x; w[4 * hi + 1] = v0.y; w[4 * hi + 2] = v1.x; w[4 * hi + 3] = v1.y;
       }
-      aW[ks][0] = pack_bf16(w[0], w[1]); aW[ks][1] = pack_bf16(w[2], w[3]); aW[ks][2] = pack_bf16(w[4], w[5]); aW[ks][3] = pack_bf16(w[6], w[7]);
+      aW[ks][0] = pack_t<F16>(w[0], w[1]); aW[ks][1] = pack_t<F16>(w[2], w[3]); aW[ks][2] = pack_t<F16>(w[4], w[5]); aW[ks][3] = pack_t<F16>(w[6], w[7]);
     }
     // ---- acc += W Bv: Bv rows are k (tokidx*4 + r), d contiguous -> ldmatrix.trans, two n8 tiles per x4
 #pragma unroll
@@ -274,8 +305,8 @@ tpa_factor_decode_sm80_kernel(const __nv_bfloat16* __restrict__ kpl, const __nv_
         uint32_t bf[4];
         const int mi = lane >> 3;
         ldsm_x4_t(bf, S.bv[buf] + (ks * 16 + (mi & 1) * 8 + (lane & 7)) * LDR + n2 * 16 + (mi >> 1) * 8);
-        mma16816(acc + (2 * n2) * 4, aW[ks], bf[0], bf[1]);
-        mma16816(acc + (2 * n2 + 1) * 4, aW[ks], bf[2], bf[3]);
+        mma_t<F16>(acc + (2 * n2) * 4, aW[ks], bf[0], bf[1]);
+        mma_t<F16>(acc + (2 * n2 + 1) * 4, aW[ks], bf[2], bf[3]);
       }
     }
     // ---- halo of the next tile = this tile's last token: its B rows (both planes) into rows 0..R-1 of the next
@@ -312,20 +343,27 @@ void tpa_factor_decode_sm80_launch(torch::Tensor q, torch::Tensor kplane, torch:
   TORCH_CHECK(hqp >= HQ && part_o.size(3) == D && part_o.is_contiguous() && part_m.is_contiguous() && part_l.is_contiguous());
   TORCH_CHECK((kplane.stride(0) * 2) % 16 == 0 && reinterpret_cast<uintptr_t>(kplane.data_ptr()) % 16 == 0 &&
               reinterpret_cast<uintptr_t>(vplane.data_ptr()) % 16 == 0, "factor planes must be 16B aligned");
-  static bool attr_set = false;
+  const bool f16 = kplane.dtype() == torch::kHalf;
+  TORCH_CHECK((f16 || kplane.dtype() == torch::kBFloat16) && vplane.dtype() == kplane.dtype() && q.dtype() == torch::kBFloat16,
+              "factor planes bf16 or fp16, q bf16");
+  static bool attr_set[2] = {false, false};
   const int smem = (int)sizeof(Smem);
-  if (!attr_set) { cudaFuncSetAttribute(tpa_factor_decode_sm80_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem); attr_set = true; }
-  tpa_factor_decode_sm80_kernel<<<dim3(B, SPLIT), THREADS, smem, c10::cuda::getCurrentCUDAStream()>>>(
-      reinterpret_cast<const __nv_bfloat16*>(kplane.data_ptr()), reinterpret_cast<const __nv_bfloat16*>(vplane.data_ptr()), (long long)kplane.stride(0),
-      reinterpret_cast<const __nv_bfloat16*>(q.data_ptr()), block_table.data_ptr<int>(), (int)block_table.stride(0), seq_lens.data_ptr<int>(),
-      part_o.data_ptr<float>(), part_m.data_ptr<float>(), part_l.data_ptr<float>(), hqp, (float)sm_scale, (float)softcap,
-      tok_per_split.data_ptr<int>(), (int)block_size);
+  auto launch = [&](auto kernel) {
+    if (!attr_set[f16]) { cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem); attr_set[f16] = true; }
+    kernel<<<dim3(B, SPLIT), THREADS, smem, c10::cuda::getCurrentCUDAStream()>>>(
+        reinterpret_cast<const __nv_bfloat16*>(kplane.data_ptr()), reinterpret_cast<const __nv_bfloat16*>(vplane.data_ptr()), (long long)kplane.stride(0),
+        reinterpret_cast<const __nv_bfloat16*>(q.data_ptr()), block_table.data_ptr<int>(), (int)block_table.stride(0), seq_lens.data_ptr<int>(),
+        part_o.data_ptr<float>(), part_m.data_ptr<float>(), part_l.data_ptr<float>(), hqp, (float)sm_scale, (float)softcap,
+        tok_per_split.data_ptr<int>(), (int)block_size);
+  };
+  if (f16) launch(tpa_factor_decode_sm80_kernel<true>);
+  else launch(tpa_factor_decode_sm80_kernel<false>);
 }
 int64_t tpa_factor_sm80_smem_bytes() { return sizeof(Smem); }
 int64_t tpa_factor_sm80_occupancy() {
   const int smem = (int)sizeof(Smem);
-  cudaFuncSetAttribute(tpa_factor_decode_sm80_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-  int nb = -1; cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, tpa_factor_decode_sm80_kernel, THREADS, smem);
+  cudaFuncSetAttribute(tpa_factor_decode_sm80_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+  int nb = -1; cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, tpa_factor_decode_sm80_kernel<false>, THREADS, smem);
   return nb;
 }
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
