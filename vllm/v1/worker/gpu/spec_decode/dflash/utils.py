@@ -72,4 +72,7 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
             del dflash_model.lm_head
         dflash_model.lm_head = target_lm_head
 
+    from vllm.model_executor.layers.mamba.olala.draft_lm_head import attach_int8_lm_head
+
+    attach_int8_lm_head(dflash_model)
     return dflash_model

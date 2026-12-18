@@ -802,6 +802,10 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor | None:
+        # OLALA_DRAFT_LMHEAD_INT8=1: an int8 copy of the shared lm_head for a few rows (draft logits only)
+        q8 = getattr(self, "_olala_q8_lm_head", None)
+        if q8 is not None and hidden_states.shape[0] <= q8.max_m:
+            return q8(hidden_states)
         logits = self.logits_processor(self.lm_head, hidden_states)
         if self.draft_id_to_target_id is None:
             return logits
