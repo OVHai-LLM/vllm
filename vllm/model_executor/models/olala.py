@@ -68,6 +68,7 @@ from vllm.model_executor.layers.mamba.olala.latent_moe_decode import (
     SMALL_BATCH_MAX_TOKENS,
     SMALL_BATCH_MAX_TOKENS_WITH_MEDIUM,
     small_path_max_tokens,
+    medium_int8_small_max,
     olala_moe_small,
     moe_cat_shared,
 )
@@ -433,9 +434,16 @@ class OlalaLatentMoE(nn.Module):
         # Medium batches (decode): fused routing/sort, relu^2 in the up GEMM,
         # top-k sum fused with the shared concat. Unquantized experts only;
         # OLALA_MOE_MEDIUM=0 disables it.
+        # int8 experts (W8A16) go through the persistent grouped GEMMs (latent_moe_medium.py);
+        # OLALA_MOE_MEDIUM_INT8=0 keeps them on the CUDA small path + generic Triton path.
+        self._medium_int8 = (
+            experts_quant_config is not None
+            and experts_int8
+            and os.environ.get("OLALA_MOE_MEDIUM_INT8", "1") != "0"
+        )
         self._medium_path = (
             self._small_path
-            and quant_config is None
+            and (quant_config is None or experts_quant_config is None or self._medium_int8)
             and os.environ.get("OLALA_MOE_MEDIUM", "1") != "0"
         )
         # Opt-in: medium batches through one persistent kernel (routing,
@@ -524,7 +532,9 @@ class OlalaLatentMoE(nn.Module):
         re = self.experts.routed_experts if self._small_path else None
         # int8 experts on sm8x / sm90: the CUDA small path covers up to 32 tokens
         small_max = (
-            SMALL_BATCH_MAX_TOKENS_WITH_MEDIUM
+            medium_int8_small_max(re.w13_weight)
+            if self._medium_path and re is not None and re.w13_weight.dtype == torch.int8
+            else SMALL_BATCH_MAX_TOKENS_WITH_MEDIUM
             if self._medium_path
             else small_path_max_tokens(re.w13_weight)
             if re is not None
@@ -561,6 +571,21 @@ class OlalaLatentMoE(nn.Module):
         if self._medium_path and hidden_states.shape[0] <= MEDIUM_BATCH_MAX_TOKENS:
             w_in, w_out = self._small_path_weights()
             re = self.experts.routed_experts
+            if re.w13_weight.dtype == torch.int8:
+                return olala_moe_medium(
+                    hidden_states,
+                    router_logits,
+                    self.gate.e_score_correction_bias,
+                    w_in,
+                    w_out,
+                    re.w13_weight,
+                    re.w2_weight,
+                    self.top_k,
+                    self.routed_scaling_factor,
+                    x_in=x_in,
+                    w13_scale=re.w13_scale,
+                    w2_scale=re.w2_scale,
+                )
             if UPDOWN_ENABLED:
                 medium = olala_moe_updown
             elif self._fused_moe_path:

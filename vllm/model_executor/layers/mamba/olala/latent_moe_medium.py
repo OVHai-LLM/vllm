@@ -21,6 +21,7 @@ routed weights once per step; the configs below are tuned on B300 for that.
 """
 
 import functools
+import os
 
 import torch
 
@@ -177,6 +178,103 @@ def _moe_gemm_kernel(
         tl.store(c_ptrs, acc * w[:, None], mask=rmask[:, None])
 
 
+@triton.jit
+def _moe_tile(
+    a_ptr, b_ptr, c_ptr, tw_ptr, rows_ptr, s_ptr, e, cnt, r0, pid_n, N, Kd, RCAP, stride_am, stride_cm,
+    TOPK: tl.constexpr,
+    UP: tl.constexpr,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    B_INT8: tl.constexpr,
+    ACT: tl.constexpr,
+    PM: tl.constexpr,
+    PC: tl.constexpr,
+    PPOS: tl.constexpr,
+):
+    """One (expert e, rows r0.., N block) tile of _moe_gemm_persistent_kernel: the arithmetic of
+    _moe_gemm_kernel; int8 weights (W8A16) are converted to bf16 (exact) and their per-row scale
+    applied to the fp32 accumulator."""
+    offs_n = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)).to(tl.int64)
+    offs_k = tl.arange(0, BLOCK_SIZE_K)
+    offs_r = r0 + tl.arange(0, BLOCK_SIZE_M)
+    rmask = offs_r < cnt
+    entry = tl.load(rows_ptr + e * RCAP + offs_r, mask=rmask, other=0).to(tl.int64)
+    arow = entry // TOPK if UP else entry
+    a_ptrs = a_ptr + arow[:, None] * stride_am + offs_k[None, :]
+    b_ptrs = b_ptr + e * N * Kd + offs_n[None, :] * Kd + offs_k[:, None]
+    acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+    for k in range(0, Kd // BLOCK_SIZE_K):
+        a = tl.load(a_ptrs, mask=rmask[:, None], other=0.0)
+        b = tl.load(b_ptrs)
+        if B_INT8:
+            b = b.to(tl.bfloat16)
+        a = a.to(b.dtype)
+        acc += tl.dot(a, b)
+        a_ptrs += BLOCK_SIZE_K
+        b_ptrs += BLOCK_SIZE_K
+    if B_INT8:
+        acc = acc * tl.load(s_ptr + e * N + offs_n)[None, :]
+    c_ptrs = c_ptr + entry[:, None] * stride_cm + offs_n[None, :]
+    if UP:
+        h = acc.to(tl.bfloat16).to(tl.float32)
+        tl.store(c_ptrs, olala_act(h, ACT, PM, PC, PPOS).to(tl.bfloat16), mask=rmask[:, None])
+    else:
+        w = tl.load(tw_ptr + entry, mask=rmask, other=0.0)
+        tl.store(c_ptrs, acc * w[:, None], mask=rmask[:, None])
+
+
+@triton.jit
+def _moe_gemm_persistent_kernel(
+    a_ptr,  # up: latent [M, Kd] (row entry // TOPK); down: h [M*TOPK, Kd] (row entry)
+    b_ptr,  # [E, N, Kd] bf16 or int8
+    c_ptr,  # up: h [M*TOPK, N] bf16; down: part [M*TOPK, N] fp32
+    tw_ptr,  # [M*TOPK] fp32 (down only)
+    rows_ptr,  # [E, RCAP] int32
+    cnt_ptr,  # [E] int32
+    s_ptr,  # [E, N] fp32 per-row weight scales (int8 only)
+    N,
+    Kd,
+    RCAP,
+    stride_am,
+    stride_cm,
+    E: tl.constexpr,
+    TOPK: tl.constexpr,
+    UP: tl.constexpr,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    B_INT8: tl.constexpr = False,
+    PDL: tl.constexpr = False,
+    ACT: tl.constexpr = 0,
+    PM: tl.constexpr = 0.0,
+    PC: tl.constexpr = 1.0,
+    PPOS: tl.constexpr = False,
+):
+    """_moe_gemm_kernel over a grid of about one wave: each program walks the live tiles (row block,
+    N block) with a stride of the grid size. The static grid of _moe_gemm_kernel (sized for the worst
+    case, E + MK / BLOCK_SIZE_M row blocks) is mostly programs that find no rows and exit: ~1.4k of
+    ~1.6k at 16 tokens, a large share of the kernel time on GPUs with one or two resident CTAs per SM."""
+    if PDL:
+        tl.extra.cuda.gdc_wait()
+    num_pid_n = N // BLOCK_SIZE_N
+    offs_e = tl.arange(0, E)
+    nblk = (tl.load(cnt_ptr + offs_e) + BLOCK_SIZE_M - 1) // BLOCK_SIZE_M
+    cum = tl.cumsum(nblk, axis=0)
+    total = tl.sum(nblk, axis=0) * num_pid_n
+    for t in range(tl.program_id(0), total, tl.num_programs(0)):
+        pid_m = t // num_pid_n
+        pid_n = t % num_pid_n
+        e = tl.sum((cum <= pid_m).to(tl.int32), axis=0)
+        first = tl.sum(tl.where(offs_e == e, cum - nblk, 0), axis=0)
+        e64 = e.to(tl.int64)
+        _moe_tile(
+            a_ptr, b_ptr, c_ptr, tw_ptr, rows_ptr, s_ptr, e64, tl.load(cnt_ptr + e64),
+            (pid_m - first) * BLOCK_SIZE_M, pid_n, N, Kd, RCAP, stride_am, stride_cm,
+            TOPK, UP, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, B_INT8, ACT, PM, PC, PPOS,
+        )
+
+
 # Tuned on B300 with skewed routing: (max tokens, up config, down config).
 _CONFIGS = [
     (
@@ -318,6 +416,38 @@ _CONFIGS = [
 ]
 
 
+def _c(bm, bn, bk, nw, ns, progs):
+    return dict(BLOCK_SIZE_M=bm, BLOCK_SIZE_N=bn, BLOCK_SIZE_K=bk, num_warps=nw, num_stages=ns, PROGS=progs)
+
+
+# Persistent kernel on GPUs with ~100 KB of shared memory per block (A4500 / RTX Ada / L40S), tuned on an
+# RTX A4500 with real verify-step routing and with uniform routing (blade_moe_medium_bench.py): (max tokens,
+# up, down). bf16 sits at the copy-bandwidth floor of the touched experts with any reasonable config (98-100 %
+# with uniform routing); int8 (W8A16) at 78-90 %.
+_PERSIST_SMALL_SMEM = {
+    False: [
+        (16, _c(16, 64, 64, 4, 3, 2), _c(16, 64, 64, 4, 3, 3)),
+        (32, _c(16, 64, 64, 4, 3, 2), _c(16, 128, 64, 4, 2, 4)),
+        (64, _c(16, 128, 64, 4, 2, 2), _c(16, 64, 64, 4, 3, 6)),
+        (512, _c(16, 128, 64, 4, 2, 2), _c(32, 64, 64, 4, 3, 8)),
+    ],
+    True: [
+        (16, _c(16, 64, 64, 4, 3, 6), _c(16, 64, 64, 4, 3, 6)),
+        (32, _c(16, 128, 64, 4, 2, 6), _c(16, 64, 128, 4, 3, 6)),
+        (64, _c(16, 128, 128, 4, 3, 3), _c(16, 64, 128, 4, 3, 3)),
+        (512, _c(16, 128, 128, 4, 2, 2), _c(16, 64, 128, 4, 3, 2)),
+    ],
+}
+
+
+def _persistent_table(int8: bool):
+    """Persistent-kernel configs: tuned tables on ~100 KB-smem GPUs; elsewhere (B300 / H100: not measured)
+    the static-grid table with two programs per SM."""
+    if _max_stages() < 4:
+        return _PERSIST_SMALL_SMEM[int8]
+    return [(mx, {**u, "PROGS": 2}, {**d, "PROGS": 2}) for mx, u, d in _CONFIGS]
+
+
 @functools.lru_cache(maxsize=1)
 def _max_stages() -> int:
     """The B300 configs pipeline up to 4 stages (up to 110 KB of shared memory);
@@ -326,9 +456,12 @@ def _max_stages() -> int:
     return 4 if smem >= 160 * 1024 else 3
 
 
-def _pick(M: int):
-    up, down = _CONFIGS[-1][1], _CONFIGS[-1][2]
-    for mx, u, d in _CONFIGS:
+def _pick(M: int, persistent: bool = False, int8: bool = False):
+    table = _CONFIGS
+    if persistent:
+        table = _persistent_table(int8)
+    up, down = table[-1][1], table[-1][2]
+    for mx, u, d in table:
         if mx >= M:
             up, down = u, d
             break
@@ -339,25 +472,97 @@ def _pick(M: int):
     return up, down
 
 
+@functools.lru_cache(maxsize=8)
+def _num_sms(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def persistent_enabled(w13: torch.Tensor) -> bool:
+    """int8 experts: always the persistent kernel. bf16: OLALA_MOE_MEDIUM_PERSIST=1 / 0 forces it on / off;
+    default on for ~100 KB-smem GPUs (A4500: -8 to -11 % at 16-32 tokens with correlated routing, even
+    elsewhere), off on the large-smem GPUs whose static-grid configs were tuned (B300)."""
+    if w13.dtype == torch.int8:
+        return True
+    v = os.environ.get("OLALA_MOE_MEDIUM_PERSIST", "auto")
+    if v in ("0", "1"):
+        return v == "1"
+    return _max_stages() < 4
+
+
+def moe_grouped_gemm(a, w, out, tw, rows, cnt, scale, M, top_k, up: bool, cfg: dict, persistent: bool):
+    """One grouped GEMM of the medium path (up: relu^2 epilogue into h; down: routing-weighted fp32
+    partials). ``cfg``: BLOCK_SIZE_M/N/K, num_warps, num_stages and, for the persistent kernel, PROGS
+    (programs per SM)."""
+    E, N, Kd = w.shape
+    cfg = dict(cfg)
+    progs = cfg.pop("PROGS", 2)
+    tiles = (E + triton.cdiv(M * top_k, cfg["BLOCK_SIZE_M"])) * (N // cfg["BLOCK_SIZE_N"])
+    extra = act_constexprs() if up else {}
+    if persistent:
+        dev = a.device.index if a.device.index is not None else torch.cuda.current_device()
+        grid = min(tiles, _num_sms(dev) * progs)
+        _moe_gemm_persistent_kernel[(grid,)](
+            a, w, out, tw, rows, cnt, scale if scale is not None else tw, N, Kd, M, a.stride(0), out.stride(0),
+            E=E, TOPK=top_k, UP=up, B_INT8=scale is not None, **cfg, **pdl_kwargs(), **extra,
+        )
+    else:
+        assert scale is None, "int8 experts need the persistent kernel"
+        _moe_gemm_kernel[(tiles,)](
+            a, w, out, tw, rows, cnt, N, Kd, M, a.stride(0), out.stride(0),
+            E=E, TOPK=top_k, UP=up, **cfg, **pdl_kwargs(), **extra,
+        )
+
+
+def moe_route_compact(router_logits, e_score_bias, top_k: int):
+    """Routing (ids, renormalized weights) and the per-expert entry lists (rows, cnt)."""
+    M, E = router_logits.shape
+    dev = router_logits.device
+    MK = M * top_k
+    ids = torch.empty(MK, dtype=torch.int32, device=dev)
+    tw = torch.empty(MK, dtype=torch.float32, device=dev)
+    rows = torch.empty(E, M, dtype=torch.int32, device=dev)
+    cnt = torch.empty(E, dtype=torch.int32, device=dev)
+    RB = 8
+    _route_topk_kernel[(triton.cdiv(M, RB),)](
+        router_logits, e_score_bias, ids, tw, M, router_logits.stride(0),
+        E=E, K=top_k, KP=triton.next_power_of_2(top_k), RB=RB, num_warps=4, **pdl_kwargs(),
+    )
+    _compact_kernel[(E,)](
+        ids, rows, cnt, MK, M, QP=max(triton.next_power_of_2(MK), 16), num_warps=4, **pdl_kwargs(),
+    )
+    return ids, tw, rows, cnt
+
+
 def moe_routed_medium(
     latent: torch.Tensor,  # [M, D1] bf16 (may be a strided view)
     router_logits: torch.Tensor,  # [M, E] fp32
     e_score_bias: torch.Tensor,  # [E] fp32
-    w13: torch.Tensor,  # [E, N1, D1] bf16
-    w2: torch.Tensor,  # [E, D2, N1] bf16
+    w13: torch.Tensor,  # [E, N1, D1] bf16 or int8
+    w2: torch.Tensor,  # [E, D2, N1] bf16 or int8
     top_k: int,
     configs=None,
+    w13_scale: torch.Tensor | None = None,  # [E, N1] fp32 (int8 experts)
+    w2_scale: torch.Tensor | None = None,  # [E, D2] fp32
 ):
     """Routing + both grouped GEMMs. Returns the fp32 weighted partials [M*K, D2]
     (routed scale not applied) for the epilogue kernel."""
     M, D1 = latent.shape
     E, N1, _ = w13.shape
     D2 = w2.shape[1]
-    up_cfg, down_cfg = configs if configs is not None else _pick(M)
+    persistent = persistent_enabled(w13)
+    up_cfg, down_cfg = configs if configs is not None else _pick(M, persistent, w13.dtype == torch.int8)
     assert N1 % up_cfg["BLOCK_SIZE_N"] == 0 and D2 % down_cfg["BLOCK_SIZE_N"] == 0
     assert D1 % up_cfg["BLOCK_SIZE_K"] == 0 and N1 % down_cfg["BLOCK_SIZE_K"] == 0
+    assert (w13.dtype == torch.int8) == (w13_scale is not None) and (w2.dtype == torch.int8) == (w2_scale is not None)
     dev = latent.device
     MK = M * top_k
+    if persistent:
+        _, tw, rows, cnt = moe_route_compact(router_logits, e_score_bias, top_k)
+        h = torch.empty(MK, N1, dtype=torch.bfloat16, device=dev)
+        moe_grouped_gemm(latent, w13, h, tw, rows, cnt, w13_scale, M, top_k, True, up_cfg, True)
+        part = torch.empty(MK, D2, dtype=torch.float32, device=dev)
+        moe_grouped_gemm(h, w2, part, tw, rows, cnt, w2_scale, M, top_k, False, down_cfg, True)
+        return part
     ids = torch.empty(MK, dtype=torch.int32, device=dev)
     tw = torch.empty(MK, dtype=torch.float32, device=dev)
     rows = torch.empty(E, M, dtype=torch.int32, device=dev)
@@ -436,6 +641,8 @@ def olala_moe_medium(
     top_k: int,
     routed_scale: float,
     x_in: torch.Tensor | None = None,  # precomputed hidden @ w_in.T (fp32 or bf16)
+    w13_scale: torch.Tensor | None = None,  # [E, inter] fp32 (int8 experts)
+    w2_scale: torch.Tensor | None = None,  # [E, latent] fp32 (int8 experts)
 ) -> torch.Tensor:
     """Medium-batch latent MoE: shared(x) + fc2(scale * sum_k w_k * E_k(fc1(x)))."""
     M = hidden.shape[0]
@@ -444,7 +651,8 @@ def olala_moe_medium(
     S = w_in.shape[0] - D1
     if x_in is None:
         x_in = torch.nn.functional.linear(hidden, w_in)  # [M, D1 + S]
-    part = moe_routed_medium(x_in[:, :D1], router_logits, e_score_bias, w13, w2, top_k)
+    part = moe_routed_medium(x_in[:, :D1], router_logits, e_score_bias, w13, w2, top_k,
+                             w13_scale=w13_scale, w2_scale=w2_scale)
     cat = torch.empty(M, D2 + S, dtype=hidden.dtype, device=hidden.device)
     _latent_moe_epilogue_kernel[(M, (D2 + S) // 128)](
         part,

@@ -60,6 +60,15 @@ def small_path_max_tokens(w13: torch.Tensor) -> int:
     return SMALL_BATCH_MAX_TOKENS
 
 
+# int8 experts with the medium path (persistent grouped GEMMs): the CUDA small path keeps batches up to
+# this many tokens (OLALA_MOE_MEDIUM_INT8_MIN).
+MEDIUM_INT8_SMALL_MAX = int(os.environ.get("OLALA_MOE_MEDIUM_INT8_MIN", "8"))
+
+
+def medium_int8_small_max(w13: torch.Tensor) -> int:
+    return min(MEDIUM_INT8_SMALL_MAX, small_path_max_tokens(w13))
+
+
 def _small_ext():
     global _SMALL_EXT
     if _SMALL_EXT is None:
