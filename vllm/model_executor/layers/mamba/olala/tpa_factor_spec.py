@@ -716,12 +716,19 @@ _FP_MAX_T = int(os.environ.get("OLALA_TPA_SPEC_FP_MAX_T", "6"))
 
 
 def _kernel_choice(max_qlen: int = 1) -> str:
-    """OLALA_TPA_SPEC_KERNEL: auto (default: fp for T <= _FP_MAX_T, recon above), fp (factor products,
+    """OLALA_TPA_SPEC_KERNEL: auto (default: lc for T <= 8, recon above), fp (factor products,
     csrc/tpa_factor_verify_fp_sm80.cu, or on Hopper with OLALA_TPA_SPEC_SM90=1 csrc/tpa_factor_verify_sm90.cu),
-    recon (K / V tiles rebuilt per head group, csrc/tpa_factor_verify_sm80.cu) or triton (the reference above)."""
+    recon (K / V tiles rebuilt per head group, csrc/tpa_factor_verify_sm80.cu), lc (the long-context recon kernel
+    of the same file, 4 heads per CTA and 8-key tiles, T <= 8) or triton (the reference above)."""
     k = os.environ.get("OLALA_TPA_SPEC_KERNEL", "auto")
     if k == "auto":
+        # sm_8x: lc is faster than fp / recon at T <= 8 at every context measured (A4500: T = 4 x2, T = 8 x1.4 at
+        # 2k - 128k); Hopper keeps the factor-product kernels (OLALA_TPA_SPEC_SM90) / recon
+        if max_qlen <= 8 and torch.cuda.get_device_capability()[0] == 8:
+            return "lc"
         return "fp" if max_qlen <= _FP_MAX_T else "recon"
+    if k == "lc" and max_qlen > 8:
+        return "recon"
     return k
 
 
@@ -900,6 +907,30 @@ def _cuda_attention(q, kplane, vplane, block_table, seq_lens, qsl, max_qlen, sm_
     return False
 
 
+def _cuda_attention_lc(q, kplane, vplane, block_table, seq_lens, qsl, max_qlen, sm_scale, softcap, block_size, out,
+                       nsplit, hkv, gq, head_dim, diff=None) -> bool:
+    """The long-context recon kernel (T <= 8): 4 kv heads per CTA, 8-key tiles; partials / combine as the recon kernel."""
+    ext = _load_cuda()
+    nd = qsl.shape[0] - 1
+    ctas_per_split = nd * (hkv // int(ext.lc_heads_per_cta()))
+    nsms = _num_sms(_dev_index(q))
+    if nsplit is None:
+        nsplit = _wave_splits(ctas_per_split, nsms)
+    rph = (gq * max_qlen + 15) // 16 * 16
+    qs = _i32(qsl)
+    if nsplit > 1:
+        po, pm, pl = _partials(nd, hkv, nsplit, rph, head_dim, q.device)
+    else:
+        po = pm = pl = torch.empty(0, dtype=torch.float32, device=q.device)
+    # 8-key tiles: twice the 16-key minimum of the recon kernel
+    min_tiles = 2 * _MIN_SPLIT_TILES if ctas_per_split * nsplit > nsms else 0
+    ext.verify_lc(q, kplane, vplane, _i32(block_table), _i32(seq_lens), qs, out, po, pm, pl, max_qlen, nsplit,
+                  float(sm_scale), float(softcap), int(block_size), min_tiles)
+    if nsplit > 1:
+        return _combine(po, pm, pl, qs, out, nd, hkv, gq, head_dim, rph, nsplit, max_qlen, diff)
+    return False
+
+
 def spec_num_splits(num_reqs: int, num_sms: int | None = None) -> int:
     """Splits per (request, kv head): about two waves of programs (static per batch size: CUDA-graph safe)."""
     if num_sms is None:
@@ -917,7 +948,8 @@ def _attention(q, kplane, vplane, block_table, seq_lens, qsl, max_qlen, sm_scale
     if nd == 0:
         return False
     if _use_cuda(q, hkv, gq, rank, head_dim, max_qlen):
-        fn = _cuda_attention if _kernel_choice(max_qlen) == "recon" else _cuda_attention_fp
+        kc = _kernel_choice(max_qlen)
+        fn = {"recon": _cuda_attention, "lc": _cuda_attention_lc}.get(kc, _cuda_attention_fp)
         return fn(q, kplane, vplane, block_table, seq_lens, qsl, max_qlen, sm_scale, softcap, block_size, out, nsplit,
                   hkv, gq, head_dim, diff)
     rowp = rank * head_dim + 2 * hkv * rank
