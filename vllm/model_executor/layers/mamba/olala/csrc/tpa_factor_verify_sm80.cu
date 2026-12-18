@@ -91,6 +91,8 @@ __device__ __forceinline__ uint32_t bf16x2_to_f16x2(uint32_t v) {
 }
 __device__ __forceinline__ float bf_lo(uint32_t v) { return __uint_as_float(v << 16); }
 __device__ __forceinline__ float bf_hi(uint32_t v) { return __uint_as_float(v & 0xffff0000u); }
+__device__ __forceinline__ float ex2(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x)); return y; }
+__device__ __forceinline__ float rcp_approx(float x) { float y; asm("rcp.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x)); return y; }
 // tanh within ~2e-7 (absolute) in a few instructions (libdevice tanhf costs ~25 per score)
 __device__ __forceinline__ float tanh_fast(float x) {
   const float e = __expf(2.f * fabsf(x));
@@ -469,7 +471,8 @@ __global__ void __maxnreg__((NT == 4 || NT == 8) ? 255 : 168) tpa_verify_kernel(
 constexpr int G8 = 4, BN8 = SB, NCOEF8 = 2 * G8 * R;                     // C | D of the CTA's heads, per token and plane
 constexpr int STAGE8_B = 2 * NTOK * R * D * 2, STAGE8 = STAGE8_B + 2 * SB * NCOEF8 * 2;
 constexpr int KV8 = 2 * BN8 * LDR;                                         // one head's K and V 8-key tile (bf16 elements)
-__host__ __device__ inline int smem8_bytes(int NST) { return NST * STAGE8 + 2 * G8 * KV8 * 2 + 2 * NST * 8; }
+constexpr int LC_NSLOT = 2;   // K / V tile slots of the long-context kernel (double buffer)
+__host__ __device__ inline int smem8_bytes(int NST) { return NST * STAGE8 + LC_NSLOT * G8 * KV8 * 2 + 2 * NST * 8; }
 
 template <bool F16>
 __device__ __forceinline__ void mma1688_t(float* c, const uint32_t* a, uint32_t b) {
@@ -562,6 +565,12 @@ __device__ __forceinline__ void rebuild8(const char* __restrict__ smem, int st, 
   }
 }
 
+#ifdef LC_TRACE
+// per CTA (consumer warp w lane 0 at [16 w ..], producer warp 0 lane 0 at [16 * 8 ..]): [0] tiles, [1] stage wait,
+// [2] Q K^T + rebuild, [3] softmax, [4] P V, [5] tile barrier, [6] total, [7] prologue, [8] epilogue;
+// producer: [0] stages, [1] empty wait, [2] total; [15] smid
+__device__ long long g_lc_trace[8192 * 16 * 10];
+#endif
 template <int WPH, bool F16>
 __global__ void __maxnreg__(WPH == 1 ? 255 : 168) tpa_verify_lc_kernel(const Args a) {
   constexpr int G = G8, ncw = G * WPH, nct = ncw * 32, RPH = WPH * 16, NTT = 2 * BN8 * (D / 8) / nct;
@@ -569,6 +578,14 @@ __global__ void __maxnreg__(WPH == 1 ? 255 : 168) tpa_verify_lc_kernel(const Arg
   const int NST = a.NST;
   const int hg = blockIdx.x, s = blockIdx.y, req = blockIdx.z, t = threadIdx.x;
   const int warp = t >> 5, lane = t & 31, g = lane >> 2, qd = lane & 3;
+#ifdef LC_TRACE
+  long long* trc = g_lc_trace + ((size_t)(blockIdx.z * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x) * 160 + min(warp, 9) * 16;
+  long long tt[16] = {0};
+  const long long t_start = clock64();
+#define LCT(v) long long v = clock64()
+#else
+#define LCT(v) do {} while (0)
+#endif
   const int q0 = a.qsl[req], qlen = a.qsl[req + 1] - q0, seqlen = a.seql[req];
   if (qlen <= 0) return;
   const int ctx0 = seqlen - qlen;
@@ -586,7 +603,7 @@ __global__ void __maxnreg__(WPH == 1 ? 255 : 168) tpa_verify_lc_kernel(const Arg
   }
   const int* btr = a.bt + (size_t)req * a.bt_rs;
   __nv_bfloat16* kvbuf = reinterpret_cast<__nv_bfloat16*>(smem + NST * STAGE8);
-  uint64_t* full = reinterpret_cast<uint64_t*>(smem + NST * STAGE8 + 2 * G * KV8 * 2);
+  uint64_t* full = reinterpret_cast<uint64_t*>(smem + NST * STAGE8 + LC_NSLOT * G * KV8 * 2);
   uint64_t* empty = full + NST;
   if (t == 0) {
     for (int i = 0; i < NST; ++i) { mbar_init(full + i, 32); mbar_init(empty + i, ncw); }
@@ -605,7 +622,13 @@ __global__ void __maxnreg__(WPH == 1 ? 255 : 168) tpa_verify_lc_kernel(const Arg
       const int st = j % NST;
       const long long rowl = row_next;
       if (j + a.NPW < ntiles) row_next = row_of(j + a.NPW);
+#ifdef LC_TRACE
+      const long long tw0 = clock64();
+#endif
       if (j >= NST) mbar_wait(empty + st, ((j / NST) - 1) & 1);
+#ifdef LC_TRACE
+      tt[1] += clock64() - tw0; tt[0] += 1;
+#endif
       char* sb = smem + st * STAGE8;
       const unsigned vmask = __ballot_sync(0xffffffffu, rowl >= 0);
 #pragma unroll
@@ -626,6 +649,9 @@ __global__ void __maxnreg__(WPH == 1 ? 255 : 168) tpa_verify_lc_kernel(const Arg
       }
       mbar_cp_arrive(full + st);
     }
+#ifdef LC_TRACE
+    if (lane == 0) { trc[0] = tt[0]; trc[1] = tt[1]; trc[2] = clock64() - t_start; }
+#endif
     return;
   }
 
@@ -655,17 +681,21 @@ __global__ void __maxnreg__(WPH == 1 ? 255 : 168) tpa_verify_lc_kernel(const Arg
 #pragma unroll
   for (int i = 0; i < 16; ++i) { o[i][0] = 0.f; o[i][1] = 0.f; o[i][2] = 0.f; o[i][3] = 0.f; }
   float m_i[2] = {-INFINITY, -INFINITY}, l_i[2] = {0.f, 0.f};
-  const float cap = a.softcap, inv_cap = cap > 0.f ? 1.f / cap : 0.f;
+  const float cap = a.softcap;
+  const float c_z = cap > 0.f ? 2.f * 1.4426950408889634f * a.sm_scale / cap : 1.4426950408889634f * a.sm_scale;
+  const float c_u = cap * 1.4426950408889634f;
 
-  auto step = [&](int j, auto reb) {
+  // Q K^T of tile j (K / V slot j % LC_NSLOT) into sc; with reb, the rebuild of tile j + 1 (stage (j + 1) % NST, slot
+  // (j + 1) % LC_NSLOT) interleaved: its FMA work fills the MMA latencies
+  auto qk = [&](int j, float (&sc)[4], auto reb) {
     constexpr bool REB = decltype(reb)::value;
-    const int n0 = k_lo + j * BN8;
-    const __nv_bfloat16* sK = kvbuf + (size_t)(j & 1) * G * KV8 + (size_t)(gi * 2) * BN8 * LDR;
-    const __nv_bfloat16* sV = sK + (size_t)BN8 * LDR;
+    const __nv_bfloat16* sK = kvbuf + (size_t)(j % LC_NSLOT) * G * KV8 + (size_t)(gi * 2) * BN8 * LDR;
     const int jr = j + 1, sr = jr % NST, nr0 = k_lo + jr * BN8;
-    __nv_bfloat16* kvd = kvbuf + (size_t)(jr & 1) * G * KV8;
+    __nv_bfloat16* kvd = kvbuf + (size_t)(jr % LC_NSLOT) * G * KV8;
     if constexpr (REB) mbar_wait(full + sr, (jr / NST) & 1);
-    float sc[4] = {0.f, 0.f, 0.f, 0.f}, sc2[4] = {0.f, 0.f, 0.f, 0.f};
+    float sc2[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int k = 0; k < 4; ++k) sc[k] = 0.f;
 #pragma unroll
     for (int k2 = 0; k2 < 4; ++k2) {
       uint32_t bk[4];
@@ -682,42 +712,53 @@ __global__ void __maxnreg__(WPH == 1 ? 255 : 168) tpa_verify_lc_kernel(const Arg
     }
 #pragma unroll
     for (int k = 0; k < 4; ++k) sc[k] += sc2[k];
+  };
+  // softmax and P V of tile j from its scores. Lazy running max: the row offset m_i only moves when a score exceeds it
+  // by more than LAZY_TH (p <= e^8: well inside fp16 / fp32), detected with one warp vote; row sums stay per lane
+  // (quad-reduced at the end). Same result as the exact running max up to roundings.
+  auto attend = [&](int j, float (&sc)[4]) {
+    const int n0 = k_lo + j * BN8;
+    const __nv_bfloat16* sV = kvbuf + (size_t)(j % LC_NSLOT) * G * KV8 + (size_t)(gi * 2 + 1) * BN8 * LDR;
+    // scores in log2 units: u = cap log2(e) tanh(s scale / cap) = c_u - 2 c_u / (1 + 2^(s c_z)) (no |x| / copysign:
+    // the form holds for both signs), p = 2^(u - m)
+    constexpr float LAZY_TH = 8.f * 1.4426950408889634f;
     float mx[2] = {-INFINITY, -INFINITY};
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
       const int key = n0 + 2 * qd + (k & 1), e = k >> 1;
-      float v = sc[k] * a.sm_scale;
-      if (cap > 0.f) v = cap * tanh_fast(v * inv_cap);
+      float u;
+      if (cap > 0.f) {
+        const float r = rcp_approx(1.f + ex2(sc[k] * c_z));
+        u = fmaf(-2.f * c_u, r, c_u);
+      } else {
+        u = sc[k] * c_z;
+      }
       const bool ok = key < k_hi && key <= (e ? lim1 : lim0);
-      v = ok ? v : -INFINITY;
-      sc[k] = v;
-      mx[e] = fmaxf(mx[e], v);
+      u = ok ? u : -INFINITY;
+      sc[k] = u;
+      mx[e] = fmaxf(mx[e], u);
     }
-    float scale[2], msafe[2], rs[2];
+    const bool up = sc[0] > m_i[0] + LAZY_TH || sc[1] > m_i[0] + LAZY_TH || sc[2] > m_i[1] + LAZY_TH || sc[3] > m_i[1] + LAZY_TH;
+    if (__any_sync(0xffffffffu, up)) {
+      float scale[2];
 #pragma unroll
-    for (int e = 0; e < 2; ++e) {
-      mx[e] = fmaxf(mx[e], __shfl_xor_sync(0xffffffffu, mx[e], 1));
-      mx[e] = fmaxf(mx[e], __shfl_xor_sync(0xffffffffu, mx[e], 2));
-      const float mn = fmaxf(m_i[e], mx[e]);
-      msafe[e] = mn == -INFINITY ? 0.f : mn;
-      scale[e] = __expf(m_i[e] - msafe[e]);
-      m_i[e] = mn;
-    }
-    float p[4];
-    p[0] = __expf(sc[0] - msafe[0]); p[1] = __expf(sc[1] - msafe[0]);
-    p[2] = __expf(sc[2] - msafe[1]); p[3] = __expf(sc[3] - msafe[1]);
-    rs[0] = p[0] + p[1];
-    rs[1] = p[2] + p[3];
-#pragma unroll
-    for (int e = 0; e < 2; ++e) {
-      rs[e] += __shfl_xor_sync(0xffffffffu, rs[e], 1);
-      rs[e] += __shfl_xor_sync(0xffffffffu, rs[e], 2);
-      l_i[e] = l_i[e] * scale[e] + rs[e];
-    }
-    if (__any_sync(0xffffffffu, scale[0] != 1.f || scale[1] != 1.f)) {
+      for (int e = 0; e < 2; ++e) {
+        mx[e] = fmaxf(mx[e], __shfl_xor_sync(0xffffffffu, mx[e], 1));
+        mx[e] = fmaxf(mx[e], __shfl_xor_sync(0xffffffffu, mx[e], 2));
+        const float mn = fmaxf(m_i[e], mx[e]);
+        scale[e] = mn == -INFINITY ? 1.f : ex2(m_i[e] - mn);
+        m_i[e] = mn;
+        l_i[e] *= scale[e];
+      }
 #pragma unroll
       for (int i = 0; i < 16; ++i) { o[i][0] *= scale[0]; o[i][1] *= scale[0]; o[i][2] *= scale[1]; o[i][3] *= scale[1]; }
     }
+    const float ms0 = m_i[0] == -INFINITY ? 0.f : m_i[0], ms1 = m_i[1] == -INFINITY ? 0.f : m_i[1];
+    float p[4];
+    p[0] = ex2(sc[0] - ms0); p[1] = ex2(sc[1] - ms0);
+    p[2] = ex2(sc[2] - ms1); p[3] = ex2(sc[3] - ms1);
+    l_i[0] += p[0] + p[1];
+    l_i[1] += p[2] + p[3];
     // A of m16n8k8 (rows g / g + 8, keys 2 qd ..) straight from the score fragment
     const uint32_t pa[2] = {pack_t<F16>(p[0], p[1]), pack_t<F16>(p[2], p[3])};
 #pragma unroll
@@ -739,11 +780,28 @@ __global__ void __maxnreg__(WPH == 1 ? 255 : 168) tpa_verify_lc_kernel(const Arg
     if (lane == 0) mbar_arrive(empty);
   }
   bar_sync(BAR_CONS, nct);
+#ifdef LC_TRACE
+  if (lane == 0) { tt[0] = ntiles; tt[7] = clock64() - t_start; }
+#endif
   for (int it = 0; it < ntiles; ++it) {
-    if (it + 1 < ntiles) step(it, Reb{});
-    else step(it, NoReb{});
+    float sc[4];
+    if (it + 1 < ntiles) qk(it, sc, Reb{});
+    else qk(it, sc, NoReb{});
+    attend(it, sc);
+    LCT(b0);
     bar_sync(BAR_CONS, nct);
+#ifdef LC_TRACE
+    if (lane == 0) tt[5] += clock64() - b0;
+#endif
   }
+#pragma unroll
+  for (int e = 0; e < 2; ++e) {
+    l_i[e] += __shfl_xor_sync(0xffffffffu, l_i[e], 1);
+    l_i[e] += __shfl_xor_sync(0xffffffffu, l_i[e], 2);
+  }
+#ifdef LC_TRACE
+  const long long te0 = clock64();
+#endif
   const size_t base = (((size_t)req * HKV + head) * a.NSPLIT + s) * RPH;
 #pragma unroll
   for (int e = 0; e < 2; ++e) {
@@ -759,9 +817,17 @@ __global__ void __maxnreg__(WPH == 1 ? 255 : 168) tpa_verify_lc_kernel(const Arg
       float* pp = a.po + (base + r) * D;
 #pragma unroll
       for (int jt = 0; jt < 16; ++jt) *reinterpret_cast<float2*>(pp + jt * 8 + 2 * qd) = make_float2(o[jt][2 * e], o[jt][2 * e + 1]);
-      if (qd == 0) { a.pm[base + r] = m_i[e]; a.pl[base + r] = l_i[e]; }
+      if (qd == 0) { a.pm[base + r] = m_i[e] == -INFINITY ? -INFINITY : m_i[e] * 0.6931471805599453f; a.pl[base + r] = l_i[e]; }
     }
   }
+#ifdef LC_TRACE
+  if (lane == 0) {
+    tt[8] = clock64() - te0; tt[6] = clock64() - t_start;
+    for (int i = 0; i < 9; ++i) trc[i] = tt[i];
+    unsigned smid; asm volatile("mov.u32 %0, %%smid;" : "=r"(smid));
+    trc[15] = smid;
+  }
+#endif
 }
 }  // namespace
 
@@ -886,7 +952,32 @@ void tpa_factor_verify_lc(torch::Tensor q, torch::Tensor kplane, torch::Tensor v
   else { if (f16) launch(tpa_verify_lc_kernel<2, true>); else launch(tpa_verify_lc_kernel<2, false>); }
 }
 
+#ifdef LC_TRACE
+torch::Tensor lc_trace(int64_t n) {
+  auto out = torch::empty({n * 160}, torch::dtype(torch::kInt64));
+  cudaMemcpyFromSymbol(out.data_ptr(), g_lc_trace, n * 160 * sizeof(long long));
+  return out;
+}
+#endif
+// (regs, local bytes) of the long-context kernels <WPH = 1, 2> x <bf16, fp16> and of the T = 16 recon kernel (fp16)
+std::vector<int64_t> verify_attrs() {
+  std::vector<int64_t> out;
+  auto one = [&](auto kernel) {
+    cudaFuncAttributes fa{};
+    cudaFuncGetAttributes(&fa, kernel);
+    out.push_back(fa.numRegs); out.push_back((int64_t)fa.localSizeBytes);
+  };
+  one(tpa_verify_lc_kernel<1, false>); one(tpa_verify_lc_kernel<1, true>);
+  one(tpa_verify_lc_kernel<2, false>); one(tpa_verify_lc_kernel<2, true>);
+  one(tpa_verify_kernel<2, 2, true>);
+  return out;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("attrs", &verify_attrs);
+#ifdef LC_TRACE
+  m.def("lc_trace", &lc_trace);
+#endif
   m.def("verify", &tpa_factor_verify);
   m.def("heads_per_cta", &verify_heads_per_cta);
   m.def("verify_lc", &tpa_factor_verify_lc);
