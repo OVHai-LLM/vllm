@@ -106,6 +106,7 @@ struct Args {
   float sm_scale, softcap;
   int RPH, NSPLIT, NST, NPW;                         // NPW producer warps (stage j -> producer j % NPW)
   int MIN_TILES;                                     // > 0: a request uses ceil(tiles / MIN_TILES) <= NSPLIT splits
+  int ACT_MAX;                                       // > 0: at most this many active splits (NSPLIT is a power of two)
 };
 
 __host__ __device__ inline int smem_bytes(int G, int NST) { return NST * STAGE + 2 * G * KV_HEAD + 2 * NST * 8; }
@@ -232,7 +233,8 @@ __global__ void __maxnreg__((NT == 4 || NT == 8) ? 255 : 168) tpa_verify_kernel(
   const int ctx0 = seqlen - qlen;
   // splits of this request: all NSPLIT, or (multi-wave grids) at least MIN_TILES tiles each, so a short context does
   // not pay NSPLIT CTA starts / partial write-backs and their combine; its unused splits only mark their partials empty
-  const int act = a.MIN_TILES > 0 ? max(1, min(a.NSPLIT, ((seqlen + BN - 1) / BN + a.MIN_TILES - 1) / a.MIN_TILES)) : a.NSPLIT;
+  const int nsp = a.ACT_MAX > 0 ? min(a.NSPLIT, a.ACT_MAX) : a.NSPLIT;
+  const int act = a.MIN_TILES > 0 ? max(1, min(nsp, ((seqlen + BN - 1) / BN + a.MIN_TILES - 1) / a.MIN_TILES)) : nsp;
   const int chunk = ((seqlen + act - 1) / act + BN - 1) / BN * BN;
   const int k_lo = s * chunk, k_hi = min(seqlen, k_lo + chunk);
   const int ntiles = k_hi > k_lo ? (k_hi - k_lo + BN - 1) / BN : 0;
@@ -570,7 +572,8 @@ __global__ void __maxnreg__(WPH == 1 ? 255 : 168) tpa_verify_lc_kernel(const Arg
   const int q0 = a.qsl[req], qlen = a.qsl[req + 1] - q0, seqlen = a.seql[req];
   if (qlen <= 0) return;
   const int ctx0 = seqlen - qlen;
-  const int act = a.MIN_TILES > 0 ? max(1, min(a.NSPLIT, ((seqlen + BN8 - 1) / BN8 + a.MIN_TILES - 1) / a.MIN_TILES)) : a.NSPLIT;
+  const int nsp = a.ACT_MAX > 0 ? min(a.NSPLIT, a.ACT_MAX) : a.NSPLIT;
+  const int act = a.MIN_TILES > 0 ? max(1, min(nsp, ((seqlen + BN8 - 1) / BN8 + a.MIN_TILES - 1) / a.MIN_TILES)) : nsp;
   const int chunk = ((seqlen + act - 1) / act + BN8 - 1) / BN8 * BN8;
   const int k_lo = s * chunk, k_hi = min(seqlen, k_lo + chunk);
   const int ntiles = k_hi > k_lo ? (k_hi - k_lo + BN8 - 1) / BN8 : 0;
@@ -806,7 +809,7 @@ template <bool F16, class F> static void with_kernel(int G, int W, F&& launch) {
 void tpa_factor_verify(torch::Tensor q, torch::Tensor kplane, torch::Tensor vplane, torch::Tensor block_table,
                        torch::Tensor seq_lens, torch::Tensor qsl, torch::Tensor out, torch::Tensor po, torch::Tensor pm,
                        torch::Tensor pl, int64_t T, int64_t nsplit, double sm_scale, double softcap, int64_t block_size,
-                       int64_t min_tiles) {
+                       int64_t min_tiles, int64_t act_max) {
   const int nd = qsl.size(0) - 1;
   TORCH_CHECK(T >= 1 && T <= 16, "Olala TPA verify: 1 <= T <= 16");
   TORCH_CHECK(q.dtype() == torch::kBFloat16 && q.stride(1) == 1 && q.size(1) == HQ * D && out.stride(1) == 1, "q / out: (N, 48 * 128) bf16 rows");
@@ -826,6 +829,7 @@ void tpa_factor_verify(torch::Tensor q, torch::Tensor kplane, torch::Tensor vpla
   a.po = po.data_ptr<float>(); a.pm = pm.data_ptr<float>(); a.pl = pl.data_ptr<float>();
   a.sm_scale = (float)sm_scale; a.softcap = (float)softcap;
   a.RPH = (int)((4 * T + 15) / 16 * 16); a.NSPLIT = (int)nsplit; a.NST = NST; a.MIN_TILES = (int)min_tiles;
+  a.ACT_MAX = (int)act_max;
   const int W = G * (a.RPH / 16);
   // two producer warps (one cp.async stream does not keep up with the consumers) when the CTA stays within 12 warps
   a.NPW = W + 2 <= 12 ? 2 : 1;
@@ -846,7 +850,7 @@ int64_t verify_lc_heads_per_cta() { return G8; }
 void tpa_factor_verify_lc(torch::Tensor q, torch::Tensor kplane, torch::Tensor vplane, torch::Tensor block_table,
                           torch::Tensor seq_lens, torch::Tensor qsl, torch::Tensor out, torch::Tensor po, torch::Tensor pm,
                           torch::Tensor pl, int64_t T, int64_t nsplit, double sm_scale, double softcap, int64_t block_size,
-                          int64_t min_tiles) {
+                          int64_t min_tiles, int64_t act_max) {
   const int nd = qsl.size(0) - 1;
   TORCH_CHECK(T >= 1 && T <= 8, "Olala TPA verify (long-context kernel): 1 <= T <= 8");
   TORCH_CHECK(q.dtype() == torch::kBFloat16 && q.stride(1) == 1 && q.size(1) == HQ * D && out.stride(1) == 1, "q / out: (N, 48 * 128) bf16 rows");
@@ -865,6 +869,7 @@ void tpa_factor_verify_lc(torch::Tensor q, torch::Tensor kplane, torch::Tensor v
   a.po = po.data_ptr<float>(); a.pm = pm.data_ptr<float>(); a.pl = pl.data_ptr<float>();
   a.sm_scale = (float)sm_scale; a.softcap = (float)softcap;
   a.RPH = (int)((4 * T + 15) / 16 * 16); a.NSPLIT = (int)nsplit; a.MIN_TILES = (int)min_tiles; a.NPW = 2;
+  a.ACT_MAX = (int)act_max;
   const int maxs = max_smem();
   int NST = 2;
   while (NST < 6 && smem8_bytes(NST + 1) <= maxs) ++NST;

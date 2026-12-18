@@ -873,6 +873,23 @@ def _use_cuda(q, hkv, gq, rank, head_dim, max_qlen) -> bool:
 _MIN_SPLIT_TILES = int(os.environ.get("OLALA_TPA_SPEC_MIN_SPLIT_TILES", "32"))
 
 
+def _split_grid(ctas_per_split: int, num_sms: int, nsplit: int | None) -> tuple[int, int]:
+    """(launched splits, active-split cap) for the recon / lc kernels (one CTA per SM). Single-wave grids launch the
+    next power of two (the combine's split axis) but activate only the splits that fill the SMs (e.g. 1 request on 56
+    SMs: 18 of 32 splits x 3 head groups = 54 CTAs instead of 16 x 3 = 48); the extra ones only mark their partials
+    empty. Otherwise the wave-quantized power of two."""
+    if nsplit is not None:
+        return nsplit, 0
+    nsplit = _wave_splits(ctas_per_split, num_sms)
+    fill = num_sms // max(ctas_per_split, 1)
+    if ctas_per_split * nsplit <= num_sms and fill > nsplit:
+        p2 = 1
+        while p2 < fill and p2 < 32:
+            p2 *= 2
+        return p2, min(fill, p2)
+    return nsplit, 0
+
+
 def _wave_splits(ctas_per_split: int, num_sms: int, max_splits: int = 32) -> int:
     """Power-of-two split count minimizing the wave-quantized time ceil(C s / SMs) / s (one CTA per SM),
     the smaller count on near ties (less combine work)."""
@@ -890,18 +907,17 @@ def _cuda_attention(q, kplane, vplane, block_table, seq_lens, qsl, max_qlen, sm_
                     nsplit, hkv, gq, head_dim, diff=None) -> bool:
     ext = _load_cuda()
     nd = qsl.shape[0] - 1
-    if nsplit is None:
-        # one CTA per SM; CTAs per split = requests x head groups
-        nsplit = _wave_splits(nd * (hkv // _heads_per_cta(max_qlen)), _num_sms(_dev_index(q)))
+    # one CTA per SM; CTAs per split = requests x head groups
+    nsplit, act_max = _split_grid(nd * (hkv // _heads_per_cta(max_qlen)), _num_sms(_dev_index(q)), nsplit)
     rph = (gq * max_qlen + 15) // 16 * 16
     qs = _i32(qsl)
     if nsplit > 1:
         po, pm, pl = _partials(nd, hkv, nsplit, rph, head_dim, q.device)
     else:
         po = pm = pl = torch.empty(0, dtype=torch.float32, device=q.device)
-    multi_wave = nd * (hkv // _heads_per_cta(max_qlen)) * nsplit > _num_sms(_dev_index(q))
+    multi_wave = nd * (hkv // _heads_per_cta(max_qlen)) * (act_max or nsplit) > _num_sms(_dev_index(q))
     ext.verify(q, kplane, vplane, _i32(block_table), _i32(seq_lens), qs, out, po, pm, pl, max_qlen, nsplit,
-               float(sm_scale), float(softcap), int(block_size), _MIN_SPLIT_TILES if multi_wave else 0)
+               float(sm_scale), float(softcap), int(block_size), _MIN_SPLIT_TILES if multi_wave else 0, act_max)
     if nsplit > 1:
         return _combine(po, pm, pl, qs, out, nd, hkv, gq, head_dim, rph, nsplit, max_qlen, diff)
     return False
@@ -914,8 +930,7 @@ def _cuda_attention_lc(q, kplane, vplane, block_table, seq_lens, qsl, max_qlen, 
     nd = qsl.shape[0] - 1
     ctas_per_split = nd * (hkv // int(ext.lc_heads_per_cta()))
     nsms = _num_sms(_dev_index(q))
-    if nsplit is None:
-        nsplit = _wave_splits(ctas_per_split, nsms)
+    nsplit, act_max = _split_grid(ctas_per_split, nsms, nsplit)
     rph = (gq * max_qlen + 15) // 16 * 16
     qs = _i32(qsl)
     if nsplit > 1:
@@ -923,9 +938,9 @@ def _cuda_attention_lc(q, kplane, vplane, block_table, seq_lens, qsl, max_qlen, 
     else:
         po = pm = pl = torch.empty(0, dtype=torch.float32, device=q.device)
     # 8-key tiles: twice the 16-key minimum of the recon kernel
-    min_tiles = 2 * _MIN_SPLIT_TILES if ctas_per_split * nsplit > nsms else 0
+    min_tiles = 2 * _MIN_SPLIT_TILES if ctas_per_split * (act_max or nsplit) > nsms else 0
     ext.verify_lc(q, kplane, vplane, _i32(block_table), _i32(seq_lens), qs, out, po, pm, pl, max_qlen, nsplit,
-                  float(sm_scale), float(softcap), int(block_size), min_tiles)
+                  float(sm_scale), float(softcap), int(block_size), min_tiles, act_max)
     if nsplit > 1:
         return _combine(po, pm, pl, qs, out, nd, hkv, gq, head_dim, rph, nsplit, max_qlen, diff)
     return False
