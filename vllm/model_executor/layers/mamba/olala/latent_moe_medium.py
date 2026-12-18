@@ -25,6 +25,7 @@ import os
 
 import torch
 
+from vllm.model_executor.layers.mamba.olala.decode_gemv import linear_sm8x
 from vllm.model_executor.layers.mamba.olala.latent_moe_decode import (
     _latent_moe_epilogue_kernel,
 )
@@ -644,13 +645,16 @@ def olala_moe_medium(
     w13_scale: torch.Tensor | None = None,  # [E, inter] fp32 (int8 experts)
     w2_scale: torch.Tensor | None = None,  # [E, latent] fp32 (int8 experts)
 ) -> torch.Tensor:
-    """Medium-batch latent MoE: shared(x) + fc2(scale * sum_k w_k * E_k(fc1(x)))."""
+    """Medium-batch latent MoE: shared(x) + fc2(scale * sum_k w_k * E_k(fc1(x))).
+
+    The two dense projections go through linear_sm8x: F.linear, or on sm_8x the skinny kernels
+    tuned for decode / verify batches."""
     M = hidden.shape[0]
     D1 = w13.shape[2]
     D2 = w2.shape[1]
     S = w_in.shape[0] - D1
     if x_in is None:
-        x_in = torch.nn.functional.linear(hidden, w_in)  # [M, D1 + S]
+        x_in = linear_sm8x(hidden, w_in)  # [M, D1 + S]
     part = moe_routed_medium(x_in[:, :D1], router_logits, e_score_bias, w13, w2, top_k,
                              w13_scale=w13_scale, w2_scale=w2_scale)
     cat = torch.empty(M, D2 + S, dtype=hidden.dtype, device=hidden.device)
@@ -668,4 +672,4 @@ def olala_moe_medium(
         **pdl_kwargs(),
         **act_constexprs(),
     )
-    return torch.nn.functional.linear(cat, w_out)
+    return linear_sm8x(cat, w_out)

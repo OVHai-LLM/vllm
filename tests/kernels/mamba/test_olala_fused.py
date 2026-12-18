@@ -269,10 +269,10 @@ def test_cuda_step_fused_preamble_parity(n: int, ssm_dtype: torch.dtype):
         torch.testing.assert_close(a.float(), b.float(), atol=2e-2, rtol=2e-2)
 
 @requires_cuda
-@pytest.mark.parametrize("m", [1, 2, 9, 16, 33, 64])
+@pytest.mark.parametrize("m", [1, 2, 9, 16, 33, 64, 80, 128])
 @pytest.mark.parametrize("n,k", [(7344, 1536), (1536, 4608), (1920, 1536)])
 def test_decode_gemv_skinny_parity(m: int, n: int, k: int):
-    """1..64-row decode projections (skinny kernel / GEMV) match F.linear, also on a
+    """1..128-row decode / verify projections (skinny kernels / GEMV) match F.linear, also on a
     row-strided input such as a slice of a wider projection output."""
     from vllm.model_executor.layers.mamba.olala.decode_gemv import decode_gemv
 
@@ -283,3 +283,53 @@ def test_decode_gemv_skinny_parity(m: int, n: int, k: int):
     out = decode_gemv(x, w)
     assert out.shape == (m, n) and out.dtype == torch.bfloat16
     torch.testing.assert_close(out.float(), ref, atol=3e-2, rtol=2e-2)
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    "cfg",
+    [
+        (64, 16, 64, 1, 3, 4, 0),
+        (64, 64, 64, 1, 3, 4, 1),
+        (128, 128, 64, 1, 3, 8, 0),
+        (64, 128, 64, -1, 4, 8, 0),
+        (64, 64, 64, -2, 2, 4, 1),
+        (128, 32, 32, -3, 3, 4, 0),
+    ],
+)
+@pytest.mark.parametrize("m,n,k", [(16, 1536, 3072), (80, 7344, 1536), (128, 1920, 1536)])
+def test_skinny_mt_parity_deterministic(cfg, m: int, n: int, k: int):
+    """Every sm_8x skinny variant (M tiles, either MMA orientation, stream-K) matches F.linear on
+    a row-strided input, and the stream-K fixup is bit-reproducible."""
+    from vllm.model_executor.layers.mamba.olala.decode_gemv import skinny_mt_linear
+
+    torch.manual_seed(m)
+    w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * k**-0.5
+    x = torch.randn(m, k + 64, device="cuda", dtype=torch.bfloat16)[:, :k]
+    ref = F.linear(x.float(), w.float())
+    out = skinny_mt_linear(x, w, cfg)
+    torch.testing.assert_close(out.float(), ref, atol=3e-2, rtol=2e-2)
+    for _ in range(3):
+        assert torch.equal(skinny_mt_linear(x, w, cfg), out)
+
+
+@requires_cuda
+@pytest.mark.parametrize("m", [1, 5, 16, 48, 128])
+@pytest.mark.parametrize("two_parts", [True, False])
+def test_entry_gemm_sm8x_parity(m: int, two_parts: bool):
+    """The merged MoE entry kernel: bf16 [fc1_latent ; shared_up] output as F.linear, fp32
+    router logits as _olala_router_logits (hi part + lo part) up to fp32 rounding."""
+    from vllm.model_executor.layers.mamba.olala.decode_gemv import entry8_cfg, entry_gemm_sm8x
+    from vllm.model_executor.models.olala import _olala_router_logits
+
+    torch.manual_seed(m)
+    n_in, e, k = 1920, 256, 1536
+    w_in = torch.randn(n_in, k, device="cuda", dtype=torch.bfloat16) * k**-0.5
+    r32 = torch.randn(e, k, device="cuda") * k**-0.5
+    hi = r32.to(torch.bfloat16)
+    rw = torch.cat([hi, (r32 - hi.float()).to(torch.bfloat16)]) if two_parts else hi
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    y, lg = entry_gemm_sm8x(x, w_in, rw, e, entry8_cfg(m))
+    assert y.dtype == torch.bfloat16 and lg.dtype == torch.float32 and lg.shape == (m, e)
+    torch.testing.assert_close(y.float(), F.linear(x.float(), w_in.float()), atol=3e-2, rtol=2e-2)
+    torch.testing.assert_close(lg, _olala_router_logits(x, rw, e), atol=2e-5, rtol=1e-5)

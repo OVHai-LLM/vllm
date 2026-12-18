@@ -55,6 +55,9 @@ from vllm.model_executor.layers.mamba.olala.decode_gemv import (
     cat_cols_shared,
     cat_rows_shared,
     decode_gemv,
+    entry8_cfg,
+    entry_gemm_sm8x,
+    is_sm8x,
     mm_f32_small,
     olala_linear,
 )
@@ -463,6 +466,26 @@ class OlalaLatentMoE(nn.Module):
             and self.gate.weight.dtype == self.fc1_latent_proj.weight.dtype
             and os.environ.get("OLALA_MOE_ENTRY", "1") != "0"
         )
+        # sm_8x (A4500 / Ada): GateLinear keeps the router fp32, so the merge above is off. The
+        # bf16x2 router ([hi ; lo] = _router_w) merges with the input GEMM in one skinny kernel
+        # instead (entry_gemm_sm8x: bf16 x_in, fp32 logits = hi part + lo part, as
+        # _olala_router_logits). Where it applies, the router always runs inside the opaque MoE
+        # op, so the compiled graph does not depend on OLALA_MOE_ENTRY8 (=0 disables the merge;
+        # the op then runs the same router GEMM as before): a compile cache shared by both
+        # settings would otherwise bake in whichever traced first.
+        self._entry8_ok = (
+            self._small_path
+            and not self._entry_path
+            and current_platform.is_cuda()
+            and is_sm8x()
+            and self.gate.weight.dtype == torch.float32
+            and self._router_mode in ("bf16", "bf16x2")
+            and self.fc1_latent_proj.weight.dtype == torch.bfloat16
+            and self.hidden_size % 256 == 0
+        )
+        self._entry8_path = (
+            self._entry8_ok and os.environ.get("OLALA_MOE_ENTRY8", "1") != "0"
+        )
 
         # Registered like the mixers so the MoE call is one opaque custom op
         # and the small/generic dispatch runs inside it (see forward_dispatch).
@@ -475,7 +498,7 @@ class OlalaLatentMoE(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_shape = x.shape
         hidden_states = x.reshape(-1, orig_shape[-1])
-        if self._entry_path:
+        if self._entry_path or self._entry8_ok:
             # The router runs inside the op, merged with the input GEMM.
             out = torch.ops.vllm.olala_latent_moe(
                 hidden_states, None, _encode_layer_name(self.registry_name)
@@ -540,6 +563,25 @@ class OlalaLatentMoE(nn.Module):
             if re is not None
             else SMALL_BATCH_MAX_TOKENS
         )
+        if router_logits is None and self._entry8_ok:
+            m = hidden_states.shape[0]
+            if (
+                self._entry8_path
+                and self._router_w is not None
+                and 1 <= m
+                and (m <= small_max or (self._medium_path and m <= MEDIUM_BATCH_MAX_TOKENS))
+                and entry8_cfg(m) is not None
+            ):
+                x_in, router_logits = entry_gemm_sm8x(
+                    hidden_states, self._small_path_weights()[0], self._router_w,
+                    self.num_experts, entry8_cfg(m),
+                )
+            elif self._router_w is not None:
+                router_logits = _olala_router_logits(
+                    hidden_states, self._router_w, self.num_experts
+                )
+            else:
+                router_logits, _ = self.gate(hidden_states)
         if router_logits is None:
             m = hidden_states.shape[0]
             if m <= small_max or (self._medium_path and m <= MEDIUM_BATCH_MAX_TOKENS):

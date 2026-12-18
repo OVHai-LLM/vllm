@@ -34,6 +34,7 @@ from vllm.model_executor.layers.mamba.olala.decode_gemv import (
     cat_rows_shared,
     decode_gemv,
     is_blackwell,
+    sm8x_skinny_wins,
 )
 from vllm.model_executor.layers.mamba.olala.fallback import warn_slow_path
 from vllm.model_executor.layers.mamba.olala.diff_tpa_decode import (
@@ -455,7 +456,7 @@ class OlalaDiffTPAAttention(PluggableLayer):
             # The input projections share one GEMM over concatenated weights
             # streaming GEMV over their concatenated weights.
             w_all = self._decode_proj_weight()
-            if n <= SKINNY_MAX_M and not is_blackwell():
+            if (n <= SKINNY_MAX_M and not is_blackwell()) or sm8x_skinny_wins(n, *w_all.shape):
                 allp = decode_gemv(hidden_states, w_all)
             else:
                 # also batch 1 on Blackwell: cuBLAS streams the aligned width
