@@ -68,6 +68,30 @@ __device__ __forceinline__ uint32_t e4m3x2_to_f16x2_div256(uint32_t v16) {
   const uint32_t e = (v16 & 0xffu) | ((v16 & 0xff00u) << 8);
   return ((e & 0x00800080u) << 8) | ((e & 0x007f007fu) << 7);
 }
+// float -> e4m3 byte, round to nearest even, saturating at +-448 (cvt.rn.satfinite.e4m3; in software before sm_89,
+// where cuda_fp8.h's emulation is slow): normals round the fp32 mantissa to 3 bits; below 2^-6 the code is the
+// value in units of 2^-9 (0..8, where 8 is the smallest normal's code)
+__device__ __forceinline__ uint32_t f32_to_e4m3(float v) {
+  const uint32_t sgn = (__float_as_uint(v) >> 24) & 0x80u;
+  const float x = fminf(fabsf(v), FP8_MAX);
+  uint32_t code;
+  if (x < 0.015625f) {
+    code = (uint32_t)rintf(x * 512.f);
+  } else {
+    const uint32_t b = __float_as_uint(x);
+    const uint32_t r = b + 0x7ffffu + ((b >> 20) & 1u);   // round to nearest even at mantissa bit 20
+    code = ((((r >> 23) & 0xffu) - 120u) << 3) | ((r >> 20) & 7u);   // exponent rebased 127 -> 7
+    code = min(code, 0x7eu);
+  }
+  return sgn | code;
+}
+__device__ __forceinline__ uint16_t f32x2_to_e4m3x2(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  return __nv_cvt_float2_to_fp8x2(make_float2(lo, hi), __NV_SATFINITE, __NV_E4M3);
+#else
+  return (uint16_t)(f32_to_e4m3(lo) | (f32_to_e4m3(hi) << 8));
+#endif
+}
 // Q16 offset-binary pair -> two floats (times the half-row scale)
 __device__ __forceinline__ float2 q16x2(uint32_t u, float sc) {
   return make_float2((float)((int)(u & 0xffffu) - 32768) * sc, (float)((int)(u >> 16) - 32768) * sc);
@@ -381,10 +405,8 @@ __global__ void __launch_bounds__(THREADS, 1) replay_verify_kernel(const VArgs a
 #pragma unroll
       for (int jt = 0; jt < 8; ++jt) {
         const int col = ch * 64 + jt * 8 + 2 * qd;
-        *reinterpret_cast<__nv_fp8x2_storage_t*>(rdw + (size_t)p0 * S + col) =
-            __nv_cvt_float2_to_fp8x2(make_float2(facc[jt][0] * ri0, facc[jt][1] * ri0), __NV_SATFINITE, __NV_E4M3);
-        *reinterpret_cast<__nv_fp8x2_storage_t*>(rdw + (size_t)p1 * S + col) =
-            __nv_cvt_float2_to_fp8x2(make_float2(facc[jt][2] * ri1, facc[jt][3] * ri1), __NV_SATFINITE, __NV_E4M3);
+        *reinterpret_cast<uint16_t*>(rdw + (size_t)p0 * S + col) = f32x2_to_e4m3x2(facc[jt][0] * ri0, facc[jt][1] * ri0);
+        *reinterpret_cast<uint16_t*>(rdw + (size_t)p1 * S + col) = f32x2_to_e4m3x2(facc[jt][2] * ri1, facc[jt][3] * ri1);
       }
       if (ch == 0 && qd == 0) {
         float* rdsw = a.rds + (size_t)slot * a.rds_sst + (size_t)h * D;

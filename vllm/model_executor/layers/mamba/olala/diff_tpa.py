@@ -55,7 +55,8 @@ from vllm.model_executor.layers.mamba.olala.tpa_factor import (
 )
 from vllm.model_executor.layers.mamba.olala.tpa_factor_spec import (
     factor_spec_attention,
-    factor_spec_rows,
+    factor_spec_attention_diff,
+    factor_spec_glue,
 )
 from vllm.model_executor.layers.mamba.olala.tpa_prefill import (
     prefill_q_prescale,
@@ -595,6 +596,7 @@ class OlalaDiffTPAAttention(PluggableLayer):
             n, self.num_attention_heads_local * self.head_dim,
             dtype=hidden_states.dtype, device=hidden_states.device,
         )
+        diff_done, ndt = False, 0
         if fc.attn_metadata is None or self.shift_state.prefix not in fc.attn_metadata:
             # Profiling / dry run: no paged cache yet; dense causal attention
             # over the batch as one document (same activation footprint).
@@ -619,26 +621,33 @@ class OlalaDiffTPAAttention(PluggableLayer):
             nd, ndt = md.num_decodes, md.num_decode_tokens
             np_, npt = md.num_prefills, md.num_prefill_tokens
             if nd > 0 and ms.spec is not None:
-                # speculative verify: 1 + num_spec tokens per decode request (tpa_factor_spec)
+                # speculative verify: 1 + num_spec tokens per decode request (tpa_factor_spec). One kernel for
+                # the factor rows, pool entries and queries; the split combine of the attention also applies
+                # the differential combine to the decode rows (diff_done).
                 spec = ms.spec
                 qsl = spec.query_start_loc_d
-                factor_spec_rows(
+                gq = self.num_attention_heads_local // self.num_kv_heads_local
+                q_d = factor_spec_glue(
                     A_k_all, A_v_all, B_k_all, B_v_all, alpha_k_all, alpha_v_all, positions, slot_mapping,
                     qsl, ms.state_indices_tensor[:nd], spec.num_accepted_tokens, tuple(self.shift_state.kv_cache),
                     self.k_norm.norm.weight, self.k_norm.norm.eps, kplane, vplane,
                     self.num_kv_heads_local, self.rank, self.head_dim, spec.max_qlen,
+                    q_all[:ndt], self.q_norm.norm.weight, self.softmax_scaler, self.q_norm.norm.eps,
+                    float(getattr(self.config, "sliding_window_size", 0) or 0), self.num_attention_heads_local,
                 )
-                q_d = tpa_prefill_q(
-                    q_all[:ndt], positions[:ndt], self.q_norm.norm.weight, self.softmax_scaler,
-                    self.q_norm.norm.eps, float(getattr(self.config, "sliding_window_size", 0) or 0),
-                    self.num_attention_heads_local, self.head_dim,
-                ).reshape(ndt, -1)
-                factor_spec_attention(
-                    q_d, kplane, vplane, md.block_table[:nd], md.seq_lens[:nd], qsl, spec.max_qlen,
-                    self.scale, self.softcap, self.factor_cache.block_size, out=attn_out[:ndt],
-                    hkv=self.num_kv_heads_local, gq=self.num_attention_heads_local // self.num_kv_heads_local,
-                    rank=self.rank, head_dim=self.head_dim,
-                )
+                if gq == self.snr + 1:
+                    diff_done = factor_spec_attention_diff(
+                        q_d, kplane, vplane, md.block_table[:nd], md.seq_lens[:nd], qsl, spec.max_qlen,
+                        self.scale, self.softcap, self.factor_cache.block_size, attn_out[:ndt],
+                        lam_all[:ndt], out[:ndt], hkv=self.num_kv_heads_local, gq=gq, rank=self.rank,
+                        head_dim=self.head_dim,
+                    )
+                else:
+                    factor_spec_attention(
+                        q_d, kplane, vplane, md.block_table[:nd], md.seq_lens[:nd], qsl, spec.max_qlen,
+                        self.scale, self.softcap, self.factor_cache.block_size, out=attn_out[:ndt],
+                        hkv=self.num_kv_heads_local, gq=gq, rank=self.rank, head_dim=self.head_dim,
+                    )
             elif nd > 0 and os.environ.get("OLALA_TPA_FACTOR_DECODE_DENSE") == "1":
                 # Debug: route decode rows through the write + reconstruct + FA path.
                 reqs = (nd, list(range(nd + 1)), md.seq_lens[:nd].tolist(), [True] * nd,
@@ -682,6 +691,11 @@ class OlalaDiffTPAAttention(PluggableLayer):
                 )
             if ndt + npt < n:
                 attn_out[ndt + npt :] = 0  # cudagraph padding rows
+        if diff_done:
+            # decode rows already combined by the verify attention; prefill / padding rows left
+            tpa_diff_combine(attn_out[ndt:], lam_all[ndt:], out[ndt:], self.num_noise_heads_local,
+                             self.snr, self.head_dim)
+            return
         tpa_diff_combine(attn_out, lam_all, out, self.num_noise_heads_local,
                          self.snr, self.head_dim)
 

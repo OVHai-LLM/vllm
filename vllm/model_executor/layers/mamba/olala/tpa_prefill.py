@@ -137,8 +137,20 @@ def _tpa_q_kernel(
 ):
     """q <- (rms_norm(q) * (1 + w)) * (scaler[h] * log(clamp(pos + 1, 1, wsize))), torch roundings.
     HAS_OUT_SCALE: also times ``out_scale`` in fp32 before the final rounding."""
-    t = tl.program_id(0).to(tl.int64)
-    h = tl.program_id(1) * HB + tl.arange(0, HB)
+    _tpa_q_block(q_ptr, rs, pos_ptr, w_ptr, scaler_ptr, out_ptr, eps, wsize, out_scale,
+                 tl.program_id(0).to(tl.int64), tl.program_id(1),
+                 HQ=HQ, HB=HB, D=D, HAS_WS=HAS_WS, HAS_OUT_SCALE=HAS_OUT_SCALE)
+
+
+@triton.jit
+def _tpa_q_block(
+    q_ptr, rs, pos_ptr, w_ptr, scaler_ptr, out_ptr, eps, wsize, out_scale, t, hb,
+    HQ: tl.constexpr, HB: tl.constexpr, D: tl.constexpr, HAS_WS: tl.constexpr,
+    HAS_OUT_SCALE: tl.constexpr,
+):
+    """_tpa_q_kernel's work for token row ``t`` (int64) and head block ``hb`` (also inlined by the fused
+    speculative verify glue, tpa_factor_spec._spec_glue_kernel)."""
+    h = hb * HB + tl.arange(0, HB)
     hm = h < HQ
     d = tl.arange(0, D)
     x = tl.load(q_ptr + t * rs + h[:, None] * D + d[None, :], mask=hm[:, None], other=0.0).to(tl.float32)

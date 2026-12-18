@@ -286,6 +286,58 @@ def _decode_preamble_bc_kernel(
 
 
 @triton.jit
+def _spec_preamble_kernel(
+    zxdt_ptr, x_ptr, z_ptr, a_ptr, dt_ptr, trap_ptr, dt_bias_ptr, a_floor, stride_zxdt,
+    bc_ptr, bn_cn_ptr, wb_ptr, wc_ptr, eps, off_c, stride_bc,
+    y_ptr, qsl_ptr, nd,  # y (N, H, D): rows from qsl[nd] on (cudagraph padding) are zeroed
+    H: tl.constexpr, HB: tl.constexpr, D: tl.constexpr, S: tl.constexpr, R: tl.constexpr,
+    ZERO_CENTERED: tl.constexpr,
+):
+    """_decode_preamble_bc_kernel for verify batches, one program per (token, block of HB heads) plus two per
+    token for the B and C norms (same elementwise math; each norm row is the same [S] reduction as there),
+    instead of one program per (token, head) and per (token, norm row): 7x fewer, fuller programs. Also zeroes
+    the output rows past the decode tokens, which the verify kernel leaves untouched."""
+    n = tl.program_id(0)
+    blk = tl.program_id(1)
+    NHB: tl.constexpr = (H + HB - 1) // HB
+    if blk < NHB:
+        h = blk * HB + tl.arange(0, HB)
+        hm = h < H
+        m2 = hm[:, None]
+        offs = tl.arange(0, D)
+        base = zxdt_ptr + n.to(tl.int64) * stride_zxdt + h * (2 * D + 3)
+        row = n.to(tl.int64) * H + h
+        dst = row[:, None] * D + offs[None, :]
+        tl.store(z_ptr + dst, tl.load(base[:, None] + offs[None, :], mask=m2), mask=m2)
+        tl.store(x_ptr + dst, tl.load(base[:, None] + D + offs[None, :], mask=m2), mask=m2)
+        dt = tl.load(base + 2 * D, mask=hm).to(tl.float32)
+        a = tl.load(base + 2 * D + 1, mask=hm).to(tl.float32)
+        trap = tl.load(base + 2 * D + 2, mask=hm).to(tl.float32)
+        sp_a = tl.where(a > 20.0, a, tl.log(1.0 + tl.exp(a)))
+        v = dt + tl.load(dt_bias_ptr + h, mask=hm).to(tl.float32)
+        sp_dt = tl.where(v > 20.0, v, tl.log(1.0 + tl.exp(v)))
+        tl.store(a_ptr + row, tl.where(a_floor >= 0, tl.minimum(-sp_a, -a_floor), a_floor - sp_a), mask=hm)
+        tl.store(dt_ptr + row, sp_dt, mask=hm)
+        tl.store(trap_ptr + row, 1.0 / (1.0 + tl.exp(-trap)), mask=hm)
+        if n >= tl.load(qsl_ptr + nd):
+            tl.store(y_ptr + dst, tl.zeros([HB, D], dtype=y_ptr.dtype.element_ty), mask=m2)
+    else:
+        which = blk - NHB  # 0: B rows, 1: C rows
+        offs_s = tl.arange(0, S)
+        if which == 0:
+            w = tl.load(wb_ptr + offs_s).to(tl.float32)
+        else:
+            w = tl.load(wc_ptr + offs_s).to(tl.float32)
+        if ZERO_CENTERED:
+            w = w + 1.0
+        for r in tl.static_range(R):
+            vals = tl.load(bc_ptr + n.to(tl.int64) * stride_bc + r * S + which * off_c + offs_s).to(tl.float32)
+            inv = 1.0 / tl.sqrt(tl.sum(vals * vals) / S + eps)
+            tl.store(bn_cn_ptr + (n.to(tl.int64) * (2 * R) + which * R + r) * S + offs_s,
+                     (vals * inv * w).to(bn_cn_ptr.dtype.element_ty))
+
+
+@triton.jit
 def _prefill_prologue_kernel(
     zxdt_ptr, stride_zxdt, bc_ptr, stride_bc,
     x_ptr, z_ptr,  # out (T, H, D) contiguous
@@ -1382,19 +1434,47 @@ class OlalaMamba3Mixer(PluggableLayer, MambaBase):
         H, D, R, S = self.nheads_local, self.headdim, self.mimo_dim, self.d_state
         ndt = u.shape[0]
         zxdt, bc = self._decode_in_proj(u)
-        x, z, _A, DT, trap, bn_cn = self._decode_preamble(zxdt, bc, ndt, H, D, R, S)
+        # the verify kernel writes every decode row straight into `out` (no zero fill, no copy); the
+        # preamble zeroes the rows past the decode tokens (cudagraph padding) that it leaves untouched
+        direct = (not self._postgate_norm and out.dtype == u.dtype and out.is_contiguous()
+                  and os.environ.get("OLALA_REPLAY_SPEC_GLUE") != "unfused")
+        if direct:
+            y = out.view(ndt, H, D)
+            x, z, _A, DT, trap, bn_cn = self._spec_preamble(zxdt, bc, ndt, H, D, R, S, y, spec.query_start_loc_d,
+                                                            md.num_decodes)
+        else:
+            x, z, _A, DT, trap, bn_cn = self._decode_preamble(zxdt, bc, ndt, H, D, R, S)
+            y = torch.zeros(ndt, H, D, dtype=u.dtype, device=u.device)
         angle = bc[..., 2 * R * S :]
         bias_q, bias_k, xpj, zpj, outpj = self._decode_const_weights()
-        y = torch.zeros(ndt, H, D, dtype=u.dtype, device=u.device)
         replay_verify(
             tuple(all_pools), x, z, _A, DT, trap, bn_cn, angle, bias_q, bias_k, xpj, zpj, outpj,
             self.D, md.state_indices_tensor[: md.num_decodes], spec.query_start_loc_d,
             spec.num_accepted_tokens, y, self._replay.buffer_len, spec.max_qlen,
         )
+        if direct:
+            return
         y = y.reshape(ndt, H * D)
         if self._postgate_norm:
             y = self.output_norm(y)
         out.copy_(y.to(out.dtype))
+
+    def _spec_preamble(self, zxdt, bc, n, H, D, R, S, y, qsl, nd):
+        """_decode_preamble for verify batches (_spec_preamble_kernel), zeroing y's rows from qsl[nd] on."""
+        x = torch.empty(n, H, D, dtype=zxdt.dtype, device=zxdt.device)
+        z = torch.empty_like(x)
+        _A = torch.empty(n, H, dtype=torch.float32, device=zxdt.device)
+        DT = torch.empty_like(_A)
+        trap = torch.empty_like(_A)
+        bn_cn = torch.empty(n, 2, R, S, dtype=zxdt.dtype, device=zxdt.device)
+        HB = 16
+        _spec_preamble_kernel[(n, triton.cdiv(H, HB) + 2)](
+            zxdt, x, z, _A, DT, trap, self.dt_bias, self.A_floor, zxdt.stride(0),
+            bc, bn_cn, self.B_norm.norm.weight, self.C_norm.norm.weight, self.B_norm.norm.eps, R * S, bc.stride(0),
+            y, qsl, nd,
+            H=H, HB=HB, D=D, S=S, R=R, ZERO_CENTERED=self.B_norm.norm.zero_centered, num_warps=4,
+        )
+        return x, z, _A, DT, trap, bn_cn
 
     def _decode_spec_legacy(
         self,
