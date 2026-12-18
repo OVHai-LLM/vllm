@@ -1393,6 +1393,38 @@ class FlashAttentionImpl(AttentionImpl):
                 causal = not has_window
 
             num_splits = attn_metadata.max_num_splits
+            # sm_8x: short query blocks (DFlash / EAGLE draft layers) on FA2 run without a KV split (one CTA per
+            # request and query head); the Olala dense verify kernel packs the GQA heads and splits the context.
+            if (
+                self.vllm_flash_attn_version == 2
+                and 1 < max_seqlen_q <= 64
+                and isinstance(causal, bool)
+                and dynamic_causal is None
+                and mm_mask_mod is None
+                and rswa_mask_mod_fn is None
+                and (sliding_window_size is None or tuple(sliding_window_size) == (-1, -1))
+                and self.alibi_slopes is None
+                and not self.logits_soft_cap
+                and self.sinks is None
+                and not is_quantized_kv_cache(self.kv_cache_dtype)
+            ):
+                from vllm.model_executor.layers.mamba.olala.dense_verify_attn import (
+                    dense_verify_attention,
+                )
+
+                if dense_verify_attention(
+                    query[:num_actual_tokens],
+                    key_cache,
+                    value_cache,
+                    block_table,
+                    seqused_k,
+                    cu_seqlens_q,
+                    max_seqlen_q,
+                    self.scale,
+                    causal,
+                    output[:num_actual_tokens],
+                ):
+                    return output
             if self.fa4_hd256:
                 # hd256 requires page-aligned lengths, exact-width block
                 # tables, and no SplitKV.
