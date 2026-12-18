@@ -37,7 +37,10 @@ import torch
 
 from vllm.model_executor.layers.mamba.olala.tpa_factor import _TPA_Q_FP32 as _TPA_Q_FP32_DEC
 from vllm.model_executor.layers.mamba.olala.tpa_prefill import _tpa_q_block, tpa_prefill_q
+from vllm.logger import init_logger
 from vllm.triton_utils import tl, tldevice, triton
+
+logger = init_logger(__name__)
 
 
 # --------------------------------------------------------------------------
@@ -708,8 +711,8 @@ _FP_MAX_T = int(os.environ.get("OLALA_TPA_SPEC_FP_MAX_T", "6"))
 
 def _kernel_choice(max_qlen: int = 1) -> str:
     """OLALA_TPA_SPEC_KERNEL: auto (default: fp for T <= _FP_MAX_T, recon above), fp (factor products,
-    csrc/tpa_factor_verify_fp_sm80.cu), recon (K / V tiles rebuilt per head group, csrc/tpa_factor_verify_sm80.cu)
-    or triton (the reference above)."""
+    csrc/tpa_factor_verify_fp_sm80.cu, or on Hopper with OLALA_TPA_SPEC_SM90=1 csrc/tpa_factor_verify_sm90.cu),
+    recon (K / V tiles rebuilt per head group, csrc/tpa_factor_verify_sm80.cu) or triton (the reference above)."""
     k = os.environ.get("OLALA_TPA_SPEC_KERNEL", "auto")
     if k == "auto":
         return "fp" if max_qlen <= _FP_MAX_T else "recon"
@@ -776,20 +779,63 @@ def fp_num_splits(nd: int, max_qlen: int, num_sms: int) -> int:
     return nsplit
 
 
+@lru_cache(maxsize=1)
+def _load_cuda_sm90():
+    """csrc/tpa_factor_verify_sm90.cu (wgmma + TMA generalization of the sm_90a decode kernel), None if its JIT
+    build fails (the sm_80 kernel is used)."""
+    from vllm.model_executor.layers.mamba.olala.jit import load_extension
+
+    try:
+        return load_extension("olala_tpa_factor_verify_sm90", "tpa_factor_verify_sm90.cu",
+                              ["-O3", "-std=c++20", "--use_fast_math", "-gencode=arch=compute_90a,code=sm_90a"],
+                              ["-lcuda"])
+    except Exception as e:  # noqa: BLE001 - any build/load failure falls back
+        logger.warning("Olala: sm_90a TPA verify kernel unavailable (%s); using the sm_80 kernel.", e)
+        return None
+
+
+@lru_cache(maxsize=4)
+def _sm90_ctas_per_sm(tt: int) -> int:
+    return max(1, int(_load_cuda_sm90().info(tt)[0]))
+
+
+def _sm90_ext(q, block_size):
+    """The sm_90a factor-product verify kernel, opt-in (OLALA_TPA_SPEC_SM90=1) until it is validated on Hopper;
+    OLALA_TPA_SPEC_SM90_TT=1/2/4 forces its tokens per CTA."""
+    if os.environ.get("OLALA_TPA_SPEC_SM90", "0") != "1" or block_size % 13:
+        return None
+    if torch.cuda.get_device_capability(q.device)[0] != 9:
+        return None
+    return _load_cuda_sm90()
+
+
 def _cuda_attention_fp(q, kplane, vplane, block_table, seq_lens, qsl, max_qlen, sm_scale, softcap, block_size, out,
                        nsplit, hkv, gq, head_dim, diff=None) -> bool:
-    ext = _load_cuda_fp()
+    ext90 = _sm90_ext(q, block_size)
+    force_tt = int(os.environ.get("OLALA_TPA_SPEC_SM90_TT", "0"))
+    ext = ext90 if ext90 is not None else _load_cuda_fp()
     nd = qsl.shape[0] - 1
     if nsplit is None:
-        nsplit = fp_num_splits(nd, max_qlen, _num_sms(_dev_index(q)))
+        if ext90 is not None:   # about its occupancy in CTAs per SM; CTAs per split = requests x token groups
+            tt = int(ext90.tokens_per_cta(max_qlen, force_tt))
+            per_split = nd * ((max_qlen + tt - 1) // tt)
+            want, nsplit = max(1, (_sm90_ctas_per_sm(tt) * _num_sms(_dev_index(q))) // max(1, per_split)), 1
+            while nsplit * 2 <= min(want, 32):
+                nsplit *= 2
+        else:
+            nsplit = fp_num_splits(nd, max_qlen, _num_sms(_dev_index(q)))
     rph = (gq * max_qlen + 15) // 16 * 16
     qs = _i32(qsl)
     if nsplit > 1:
         po, pm, pl = _partials(nd, hkv, nsplit, rph, head_dim, q.device)
     else:
         po = pm = pl = torch.empty(0, dtype=torch.float32, device=q.device)
-    ext.verify(q, kplane, vplane, _i32(block_table), _i32(seq_lens), qs, out, po, pm, pl, max_qlen, nsplit, rph,
-               float(sm_scale), float(softcap), int(block_size))
+    args = (q, kplane, vplane, _i32(block_table), _i32(seq_lens), qs, out, po, pm, pl, max_qlen, nsplit, rph,
+            float(sm_scale), float(softcap), int(block_size))
+    if ext90 is not None:
+        ext90.verify(*args, force_tt)
+    else:
+        ext.verify(*args)
     if nsplit > 1:
         return _combine(po, pm, pl, qs, out, nd, hkv, gq, head_dim, rph, nsplit, max_qlen, diff)
     return False
@@ -808,17 +854,26 @@ def _use_cuda(q, hkv, gq, rank, head_dim, max_qlen) -> bool:
             and _sm80_plus(_dev_index(q)))
 
 
+def _wave_splits(ctas_per_split: int, num_sms: int, max_splits: int = 32) -> int:
+    """Power-of-two split count minimizing the wave-quantized time ceil(C s / SMs) / s (one CTA per SM),
+    the smaller count on near ties (less combine work)."""
+    best, best_t = 1, float("inf")
+    s = 1
+    while s <= max_splits:
+        t_s = -(-ctas_per_split * s // num_sms) / s
+        if t_s < best_t * 0.97:
+            best, best_t = s, t_s
+        s *= 2
+    return best
+
+
 def _cuda_attention(q, kplane, vplane, block_table, seq_lens, qsl, max_qlen, sm_scale, softcap, block_size, out,
                     nsplit, hkv, gq, head_dim, diff=None) -> bool:
     ext = _load_cuda()
     nd = qsl.shape[0] - 1
     if nsplit is None:
-        # about one wave of CTAs (one 384-thread CTA per SM): CTAs per split = requests x head groups
-        sms = _num_sms(_dev_index(q))
-        per_split = nd * (hkv // _heads_per_cta(max_qlen))
-        want, nsplit = max(1, sms // max(1, per_split)), 1
-        while nsplit * 2 <= min(want, 32):
-            nsplit *= 2
+        # one CTA per SM; CTAs per split = requests x head groups
+        nsplit = _wave_splits(nd * (hkv // _heads_per_cta(max_qlen)), _num_sms(_dev_index(q)))
     rph = (gq * max_qlen + 15) // 16 * 16
     qs = _i32(qsl)
     if nsplit > 1:
