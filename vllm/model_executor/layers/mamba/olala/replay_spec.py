@@ -19,14 +19,15 @@ Per request (``spec_state_shapes``), after the decode pools (angle, anchor, kp, 
   scr     (H, LT, 4)         fp32   ring: (A dt, gamma, beta, 0)
   cnt     (H, 4)             int32  (committed records h, pending records, ring origin, 0)
   angr    (H, LT, NA)        fp32   ring: rotary phase of each token (the kernel re-rotates B with it)
-  [rd]    (H, D, S)          fp8    e4m3 read copy of the checkpoint (Q16 only) with
+  [rd]    (H, D, S)          fp8    e4m3 read copy of the checkpoint (Q16 only), in mma fragment order
+                                    (``rd_fragment_order``), with
   [rds]   (H, D)             fp32   one scale per row
 with LT = max(L, T) + T ring entries (L = flush window, T = 1 + num_spec): a step's committed records and the
 records it appends never overlap, so the heads can share ``bsh`` (written by one of them). Window index k >= 1
 lives at ring entry ``(origin + k - 1) % LT``; entries 1..h are committed, the next ``pending`` were written by
 the last verify. Q16 anchor (``OLALA_REPLAY_SPEC_ANCHOR=q16``, default): the steps without a flush read the fp8
-copy (it never feeds the recurrence), flushes accumulate from the Q16 anchor in fp32 and rewrite both copies;
-``fp32`` keeps an fp32 anchor read every step.
+copy (it never feeds the recurrence), flushes accumulate from the Q16 anchor in fp32, rewrite both copies and read
+the new Q16 anchor; ``fp32`` keeps an fp32 anchor read every step.
 
 One verify step (one CTA per request and head, csrc/mamba3_replay_verify.cu):
   1. commit: ``h += min(num_accepted_prev, pending)`` and the phase becomes the last committed token's. Rejected
@@ -91,6 +92,16 @@ def spec_state_dtypes() -> tuple[torch.dtype, ...]:
     return ring
 
 
+def rd_fragment_order(rd: torch.Tensor) -> torch.Tensor:
+    """(..., D=64, S=128) row-major -> the kernel's order: for row tile rt (16 rows) and lane (g, qd), 64 B over the
+    k-steps ks of 16 columns, each the four m16n8k16 A registers (rows g / g + 8, columns 2 qd / 8 + 2 qd), 2 B each."""
+    lead = rd.shape[:-2]
+    v = rd.reshape(*lead, 4, 2, 8, 8, 2, 4, 2)   # rt, jr, g | ks, jc, qd, b
+    n = len(lead)
+    v = v.permute(*range(n), n, n + 2, n + 5, n + 3, n + 4, n + 1, n + 6)   # rt, g, qd, ks, jc, jr, b
+    return v.reshape(rd.shape)
+
+
 def unpack_pools(pools: tuple[torch.Tensor, ...]) -> dict:
     """Name the state tensors of either layout (9 tensors: fp32 anchor; 12: Q16 anchor + fp8 copy)."""
     if len(pools) >= 12 and pools[1].dtype == torch.int16:
@@ -126,7 +137,7 @@ def replay_spec_reset(pools: tuple[torch.Tensor, ...], slots: torch.Tensor) -> N
         st = (q.view(*q.shape[:-1], 2, q.shape[-1] // 2).float() * p["asc"][idx][..., None]).flatten(-2)
         amax = st.abs().amax(-1)
         sc = torch.where(amax > 0, amax / 448.0, torch.ones_like(amax))
-        p["rd"][idx] = (st / sc[..., None]).clamp(-448.0, 448.0).to(p["rd"].dtype)
+        p["rd"][idx] = rd_fragment_order((st / sc[..., None]).clamp(-448.0, 448.0).to(p["rd"].dtype))
         p["rds"][idx] = sc
 
 
