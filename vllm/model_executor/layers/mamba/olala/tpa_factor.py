@@ -217,12 +217,17 @@ class OlalaTPAFactorMetadataBuilder(AttentionMetadataBuilder[OlalaTPAFactorMetad
         device: torch.device,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        spec = vllm_config.speculative_config
+        self.num_spec = spec.num_speculative_tokens if spec is not None else 0
+        # speculative verify rows count as decodes (tpa_factor_spec), split exactly as the token-shift
+        # builder (olala_diff_tpa_attn) does so both metadata agree on num_decodes
+        self._init_reorder_batch_threshold(1, supports_spec_as_decode=self.num_spec > 0)
+
+    @classmethod
+    def get_cudagraph_support(cls, vllm_config, kv_cache_spec):
         if vllm_config.speculative_config is not None:
-            raise NotImplementedError(
-                "The TPA-factorized KV cache does not support speculative decoding; "
-                "set OLALA_TPA_FACTOR=0 to use the dense paged KV cache."
-            )
-        self._init_reorder_batch_threshold(1)
+            return AttentionCGSupport.UNIFORM_BATCH
+        return cls._cudagraph_support
 
     def build(
         self,
@@ -231,7 +236,13 @@ class OlalaTPAFactorMetadataBuilder(AttentionMetadataBuilder[OlalaTPAFactorMetad
         fast_build: bool = False,
     ) -> OlalaTPAFactorMetadata:
         m = common_attn_metadata
-        nd, np_, ndt, npt = split_decodes_and_prefills(m, decode_threshold=1)
+        if self.num_spec > 0:
+            nd, np_, ndt, npt = split_decodes_and_prefills(
+                m, decode_threshold=self.reorder_batch_threshold,
+                treat_short_extends_as_decodes=(m.is_prefilling is None),
+            )
+        else:
+            nd, np_, ndt, npt = split_decodes_and_prefills(m, decode_threshold=1)
         qsl_p = seq_p = init_p = pos_p = None
         if np_ > 0:
             qsl_cpu = m.query_start_loc_cpu[nd:]

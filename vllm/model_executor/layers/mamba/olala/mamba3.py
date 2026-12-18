@@ -48,6 +48,7 @@ from vllm.model_executor.layers.mamba.olala.mamba3_step_cuda import (
     replay_step_supported,
 )
 from vllm.model_executor.layers.mamba.olala.replay import replay_reset
+from vllm.model_executor.layers.mamba.olala.replay_spec import replay_spec_reset, replay_verify
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -60,6 +61,7 @@ from vllm.model_executor.layers.mamba.olala.state import (
     mamba3_state_shape,
     q16_enabled,
     replay_config,
+    replay_spec_tokens,
 )
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
@@ -579,12 +581,19 @@ class OlalaMamba3Mixer(PluggableLayer, MambaBase):
                 )
 
         self._replay = replay_config()
-        if self._replay is not None:
-            if vllm_config.speculative_config is not None:
+        # ReplaySSM + speculative decoding: every decode step is a verify step (replay_spec.py, Triton, sm_80+)
+        self._spec_tokens = replay_spec_tokens(vllm_config)
+        if self._replay is not None and self._spec_tokens:
+            if not (
+                self.headdim == 64 and self.d_state == 128 and self.mimo_dim == 4
+                and self.num_rope_angles == 32 and self.ngroups == 1 and self._hybrid_ok
+                and torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 0)
+            ):
                 raise ValueError(
-                    "OLALA_REPLAY_SSM does not support speculative decoding yet "
-                    "(the verify step reads the full state); unset it."
+                    "OLALA_REPLAY_SSM with speculative decoding needs sm_80+ and the Olala 7A1B "
+                    "Mamba3 shapes (headdim 64, d_state 128, mimo 4, 32 angles, 1 group)."
                 )
+        elif self._replay is not None:
             if not (
                 replay_step_supported(
                     self.nheads_local, self.headdim, self.d_state, self.mimo_dim,
@@ -616,6 +625,7 @@ class OlalaMamba3Mixer(PluggableLayer, MambaBase):
             self.model_config.dtype,
             self.cache_config.mamba_cache_dtype,
             self.cache_config.mamba_ssm_cache_dtype,
+            spec_tokens=self._spec_tokens,
         )
         # The CuteDSL step kernel indexes the pools in place, so their dtypes
         # are a hard precondition rather than something we can cast around.
@@ -643,7 +653,17 @@ class OlalaMamba3Mixer(PluggableLayer, MambaBase):
             d_state=self.d_state,
             mimo_dim=self.mimo_dim,
             num_rope_angles=self.num_rope_angles,
+            spec_tokens=self._spec_tokens,
         )
+
+    def get_kv_cache_spec(self, vllm_config: VllmConfig):
+        spec = super().get_kv_cache_spec(vllm_config)
+        if self._spec_tokens and spec is not None and getattr(spec, "num_speculative_blocks", 0):
+            # ReplaySSM verifies the whole window off one checkpoint: no per-draft state slots
+            import dataclasses
+
+            spec = dataclasses.replace(spec, num_speculative_blocks=0)
+        return spec
 
     # -- Forward ------------------------------------------------------------
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -755,7 +775,9 @@ class OlalaMamba3Mixer(PluggableLayer, MambaBase):
         ndt, npt = md.num_decode_tokens, md.num_prefill_tokens
 
         if md.num_decodes > 0:
-            if md.spec is not None:
+            if md.spec is not None and self._spec_tokens:
+                self._decode_replay_spec(hidden_states[:ndt], out[:ndt], md, all_pools)
+            elif md.spec is not None:
                 self._decode_spec(hidden_states[:ndt], out[:ndt], md.spec, pools)
             elif self._replay is not None:
                 self._decode_replay(
@@ -775,7 +797,9 @@ class OlalaMamba3Mixer(PluggableLayer, MambaBase):
                 md,
                 pools,
             )
-            if self._replay is not None:
+            if self._spec_tokens:
+                replay_spec_reset(all_pools, prefill_slots.to(torch.int32))
+            elif self._replay is not None:
                 replay_reset(all_pools, prefill_slots.to(torch.int32))
 
     # -- Projections --------------------------------------------------------
@@ -1343,6 +1367,28 @@ class OlalaMamba3Mixer(PluggableLayer, MambaBase):
         y_pad.index_copy_(0, dst, y_all.view(T * B, H, D))
 
         y = y_pad[:ndt].reshape(ndt, H * D)
+        if self._postgate_norm:
+            y = self.output_norm(y)
+        out.copy_(y.to(out.dtype))
+
+    def _decode_replay_spec(self, u: torch.Tensor, out: torch.Tensor, md, all_pools) -> None:
+        """ReplaySSM speculative verify (replay_spec.py): one fp32 checkpoint + an input ring per request,
+        outputs of the 1 + num_spec verify tokens without materializing their states; last step's
+        acceptance is committed on the GPU (spec.num_accepted_tokens)."""
+        spec = md.spec
+        H, D, R, S = self.nheads_local, self.headdim, self.mimo_dim, self.d_state
+        ndt = u.shape[0]
+        zxdt, bc = self._decode_in_proj(u)
+        x, z, _A, DT, trap, bn_cn = self._decode_preamble(zxdt, bc, ndt, H, D, R, S)
+        angle = bc[..., 2 * R * S :]
+        bias_q, bias_k, xpj, zpj, outpj = self._decode_const_weights()
+        y = torch.zeros(ndt, H, D, dtype=u.dtype, device=u.device)
+        replay_verify(
+            tuple(all_pools[:9]), x, z, _A, DT, trap, bn_cn, angle, bias_q, bias_k, xpj, zpj, outpj,
+            self.D, md.state_indices_tensor[: md.num_decodes], spec.query_start_loc_d,
+            spec.num_accepted_tokens, y, self._replay.buffer_len, spec.max_qlen,
+        )
+        y = y.reshape(ndt, H * D)
         if self._postgate_norm:
             y = self.output_norm(y)
         out.copy_(y.to(out.dtype))

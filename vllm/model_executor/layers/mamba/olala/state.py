@@ -73,6 +73,15 @@ def replay_config() -> ReplayConfig | None:
     return ReplayConfig(buffer_len=L, read_fp8=read == "fp8")
 
 
+def replay_spec_tokens(vllm_config) -> int:
+    """Verify tokens per decode step (1 + num_spec) when ReplaySSM runs with
+    speculative decoding, else 0."""
+    sc = getattr(vllm_config, "speculative_config", None)
+    if replay_config() is None or sc is None or not sc.num_speculative_tokens:
+        return 0
+    return 1 + int(sc.num_speculative_tokens)
+
+
 @lru_cache(maxsize=1)
 def q16_enabled() -> bool:
     """``OLALA_SSM_Q16=1``: the Mamba3 SSM state is stored as Q16, int16
@@ -95,9 +104,11 @@ def mamba3_state_dtype(
     model_dtype: ModelDType | torch.dtype,
     mamba_cache_dtype: MambaDType,
     mamba_ssm_cache_dtype: MambaDType,
+    spec_tokens: int = 0,
 ) -> tuple[torch.dtype, ...]:
     """Dtypes of ``(angle, ssm, k, v)``, then the ReplaySSM tensors if enabled
-    (see ``mamba3_state_shape``).
+    (see ``mamba3_state_shape``). ``spec_tokens`` > 0 (ReplaySSM with
+    speculative decoding, ``replay_spec.py``): the verify layout, fp32 anchor.
 
     The angle state accumulates rotary phase across the whole sequence, so it
     is always fp32 — a bf16 accumulator visibly drifts over long contexts.
@@ -117,6 +128,15 @@ def mamba3_state_dtype(
                 f"--mamba-ssm-cache-dtype {mamba_ssm_cache_dtype}"
             )
         return (torch.float32, torch.int16, state_dtype, state_dtype, torch.float32)
+    if rc is not None and spec_tokens > 0:
+        from vllm.model_executor.layers.mamba.olala.replay_spec import spec_state_dtypes
+
+        if mamba_ssm_cache_dtype not in ("auto", "float32"):
+            raise ValueError(
+                "ReplaySSM speculative verify keeps an fp32 checkpoint; got "
+                f"--mamba-ssm-cache-dtype {mamba_ssm_cache_dtype}"
+            )
+        return (torch.float32, torch.float32, state_dtype, state_dtype) + spec_state_dtypes()
     if mamba_ssm_cache_dtype == "auto":
         # ReplaySSM rounds its anchor once per window, not every step: bf16
         # holds fp32 quality there (see ReplayConfig)
@@ -138,6 +158,7 @@ def mamba3_state_shape(
     d_state: int,
     mimo_dim: int,
     num_rope_angles: int,
+    spec_tokens: int = 0,
 ) -> tuple[tuple[int, ...], ...]:
     """Shapes of ``(angle, ssm, k, v)`` per request slot, then the Q16 scales
     ``(nh, head_dim, 2)`` if ``OLALA_SSM_Q16`` is on.
@@ -159,6 +180,11 @@ def mamba3_state_shape(
     if q16_enabled():
         return shapes + ((nh, head_dim, 2),)
     rc = replay_config()
+    if rc is not None and spec_tokens > 0:
+        from vllm.model_executor.layers.mamba.olala.replay_spec import spec_state_shapes
+
+        return shapes + spec_state_shapes(nh, head_dim, d_state, mimo_dim, num_rope_angles, rc.buffer_len,
+                                          spec_tokens)
     if rc is not None:
         L = rc.buffer_len
         shapes += (

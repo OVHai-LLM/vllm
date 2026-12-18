@@ -51,6 +51,26 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
     def get_extra_attn_kwargs(
         self, attn_metadata_builder: Any, num_reqs: int
     ) -> dict[str, Any]:
+        # Olala's Mamba-3 / token-shift builders select the state of the last
+        # accepted token from num_accepted_tokens (column / entry protocol, or
+        # the ReplaySSM commit): without it every verify step after an accepted
+        # draft reads a stale state (V1 passes it in gpu_model_runner).
+        from vllm.v1.attention.backends.mamba3_attn import (
+            Mamba3AttentionMetadataBuilder,
+        )
+        from vllm.v1.attention.backends.olala_diff_tpa_attn import (
+            OlalaDiffTPAMetadataBuilder,
+        )
+
+        if isinstance(
+            attn_metadata_builder,
+            (Mamba3AttentionMetadataBuilder, OlalaDiffTPAMetadataBuilder),
+        ):
+            return {
+                "num_accepted_tokens": None
+                if self.num_accepted_tokens is None
+                else self.num_accepted_tokens[:num_reqs],
+            }
         if not isinstance(
             attn_metadata_builder,
             (

@@ -53,6 +53,10 @@ from vllm.model_executor.layers.mamba.olala.tpa_factor import (
     reconstruct_dense_kv,
     write_rows,
 )
+from vllm.model_executor.layers.mamba.olala.tpa_factor_spec import (
+    factor_spec_attention,
+    factor_spec_rows,
+)
 from vllm.model_executor.layers.mamba.olala.tpa_prefill import (
     prefill_q_prescale,
     tpa_prefill_q,
@@ -180,6 +184,9 @@ class OlalaTokenShiftState(nn.Module, MambaBase):
         self.num_kv_heads = num_kv_heads
         self.head_dim = head_dim
         self.rank = rank  # > 0: also keep the previous token's A_k / A_v (factor cache)
+        # Speculative decoding: the page holds one entry per verify position (1 + num_spec) instead of
+        # 1 + num_spec padded pages; entry t <- position t, the current entry is num_accepted - 1.
+        self.entries = 1 + int(vllm_config.num_speculative_tokens) if vllm_config.speculative_config else 1
         self.model_config = vllm_config.model_config
         self.cache_config = vllm_config.cache_config
         self.tp_size = get_tensor_model_parallel_world_size()
@@ -201,12 +208,29 @@ class OlalaTokenShiftState(nn.Module, MambaBase):
         )
 
     def get_state_shape(self) -> tuple[tuple[int, ...], ...]:
-        return token_shift_state_shape(
+        shapes = token_shift_state_shape(
             tp_world_size=self.tp_size,
             num_kv_heads=self.num_kv_heads,
             head_dim=self.head_dim,
             rank=self.rank,
         )
+        if self.entries > 1:
+            shapes = tuple((self.entries,) + tuple(sh) for sh in shapes)
+        return shapes
+
+    def get_kv_cache_spec(self, vllm_config: VllmConfig):
+        spec = super().get_kv_cache_spec(vllm_config)
+        if self.entries > 1 and spec is not None and getattr(spec, "num_speculative_blocks", 0):
+            import dataclasses
+
+            spec = dataclasses.replace(spec, num_speculative_blocks=0)
+        return spec
+
+    def pools0(self) -> tuple[torch.Tensor, ...]:
+        """(slot, ...) views of entry 0: what prefill and one-token decode read and write."""
+        if self.entries > 1:
+            return tuple(t[:, 0] for t in self.kv_cache)
+        return tuple(self.kv_cache)
 
 
 class OlalaDiffTPAAttention(PluggableLayer):
@@ -465,7 +489,7 @@ class OlalaDiffTPAAttention(PluggableLayer):
         if md is not None:
             # Pure decode batch: one kernel per (token, kv head) for the K/V
             # reconstruction, token shift, q/k norms and softmax scaling.
-            k_pool, v_pool = self.shift_state.kv_cache
+            k_pool, v_pool = self.shift_state.pools0()
             q_flat, k_flat, v_flat = tpa_decode_qkv(
                 q_all, A_k_all, A_v_all, B_k_all, B_v_all,
                 shift_alphas[0], shift_alphas[1], positions,
@@ -594,10 +618,28 @@ class OlalaDiffTPAAttention(PluggableLayer):
             slot_mapping = fc.slot_mapping[self.factor_cache.prefix]
             nd, ndt = md.num_decodes, md.num_decode_tokens
             np_, npt = md.num_prefills, md.num_prefill_tokens
-            if ms.spec is not None:
-                raise NotImplementedError(
-                    "speculative decoding with OLALA_TPA_FACTOR=1")
-            if nd > 0 and os.environ.get("OLALA_TPA_FACTOR_DECODE_DENSE") == "1":
+            if nd > 0 and ms.spec is not None:
+                # speculative verify: 1 + num_spec tokens per decode request (tpa_factor_spec)
+                spec = ms.spec
+                qsl = spec.query_start_loc_d
+                factor_spec_rows(
+                    A_k_all, A_v_all, B_k_all, B_v_all, alpha_k_all, alpha_v_all, positions, slot_mapping,
+                    qsl, ms.state_indices_tensor[:nd], spec.num_accepted_tokens, tuple(self.shift_state.kv_cache),
+                    self.k_norm.norm.weight, self.k_norm.norm.eps, kplane, vplane,
+                    self.num_kv_heads_local, self.rank, self.head_dim, spec.max_qlen,
+                )
+                q_d = tpa_prefill_q(
+                    q_all[:ndt], positions[:ndt], self.q_norm.norm.weight, self.softmax_scaler,
+                    self.q_norm.norm.eps, float(getattr(self.config, "sliding_window_size", 0) or 0),
+                    self.num_attention_heads_local, self.head_dim,
+                ).reshape(ndt, -1)
+                factor_spec_attention(
+                    q_d, kplane, vplane, md.block_table[:nd], md.seq_lens[:nd], qsl, spec.max_qlen,
+                    self.scale, self.softcap, self.factor_cache.block_size, out=attn_out[:ndt],
+                    hkv=self.num_kv_heads_local, gq=self.num_attention_heads_local // self.num_kv_heads_local,
+                    rank=self.rank, head_dim=self.head_dim,
+                )
+            elif nd > 0 and os.environ.get("OLALA_TPA_FACTOR_DECODE_DENSE") == "1":
                 # Debug: route decode rows through the write + reconstruct + FA path.
                 reqs = (nd, list(range(nd + 1)), md.seq_lens[:nd].tolist(), [True] * nd,
                         ms.state_indices_tensor[:nd].tolist(), 0)
@@ -608,7 +650,7 @@ class OlalaDiffTPAAttention(PluggableLayer):
                 )
             elif nd > 0:
                 assert ndt == nd, "factor decode path expects one token per decode request"
-                k_pool, v_pool, ak_pool, av_pool = self.shift_state.kv_cache
+                k_pool, v_pool, ak_pool, av_pool = self.shift_state.pools0()
                 q_d = factor_decode_write(
                     q_all[:nd], A_k_all[:nd], A_v_all[:nd], B_k_all[:nd], B_v_all[:nd],
                     alpha_k_all[:nd], alpha_v_all[:nd], positions[:nd],
@@ -679,7 +721,7 @@ class OlalaDiffTPAAttention(PluggableLayer):
         init_t = meta[3 * nk:4 * nk].bool()
         cu_q_dev = meta[4 * nk:4 * nk + nreq + 1].to(torch.int32)
         cu_k_dev = meta[4 * nk + nreq + 1:].to(torch.int32)
-        k_pool, v_pool, ak_pool, av_pool = self.shift_state.kv_cache
+        k_pool, v_pool, ak_pool, av_pool = self.shift_state.pools0()
         if fused_glue:
             tpa_prefill_rows(
                 A_k_all, A_v_all, B_k_all, B_v_all, alpha_k_all, alpha_v_all, positions, slots,
@@ -724,7 +766,7 @@ class OlalaDiffTPAAttention(PluggableLayer):
         B_v = B_v_all.view(npt, R, D)
         k = torch.bmm(A_k, B_k).div_(R)
         v = torch.bmm(A_v, B_v).div_(R)
-        k_pool, v_pool, ak_pool, av_pool = self.shift_state.kv_cache
+        k_pool, v_pool, ak_pool, av_pool = self.shift_state.pools0()
 
         def seeded(cur: torch.Tensor, pool: torch.Tensor) -> torch.Tensor:
             prev = torch.empty_like(cur)
@@ -845,7 +887,7 @@ class OlalaDiffTPAAttention(PluggableLayer):
             return (1 - a_k) * k, (1 - a_v) * v
 
         md: OlalaDiffTPAMetadata = attn_metadata[self.shift_state.prefix]
-        k_pool, v_pool = self.shift_state.kv_cache
+        k_pool, v_pool = self.shift_state.pools0()
         slots = md.state_indices_tensor
         nd, np_ = md.num_decodes, md.num_prefills
         ndt, npt = md.num_decode_tokens, md.num_prefill_tokens
@@ -856,8 +898,7 @@ class OlalaDiffTPAAttention(PluggableLayer):
                 md.spec,
                 k,
                 v,
-                k_pool,
-                v_pool,
+                *self.shift_state.kv_cache[:2],
                 alpha_k_all,
                 alpha_v_all,
                 positions,
@@ -983,24 +1024,27 @@ class OlalaDiffTPAAttention(PluggableLayer):
         v_shift: torch.Tensor,
         ndt: int,
     ) -> None:
-        """Token shift for spec-decode verify rows (column-slot protocol).
+        """Token shift for spec-decode verify rows (entry protocol).
 
-        Previous K/V for a request's first token comes from the pool column
-        selected by last step's acceptance; later positions shift in-batch.
-        Every position's raw K/V is stored to its own column so next step's
-        acceptance picks the right one. Inactive (row, t) writes land on the
-        reserved null block row 0.
+        ``k_pool`` / ``v_pool``: (slot, entry, Hkv, D), one entry per verify
+        position in the request's single state page. Previous K/V for a
+        request's first token comes from the entry of the last accepted token
+        (num_accepted - 1); later positions shift in-batch. Every position's
+        raw K/V is stored to its own entry so next step's acceptance picks the
+        right one. Inactive (row, t) writes land on the reserved null block 0.
         """
         qsl = spec.query_start_loc_d
         starts = qsl[:-1].long()
         qlens = torch.diff(qsl)
+        nd = starts.shape[0]
+        slots = get_forward_context().attn_metadata[self.shift_state.prefix].state_indices_tensor[:nd].long()
+        ent0 = (spec.num_accepted_tokens.long() - 1).clamp_(min=0)
         rows = torch.arange(ndt, device=k.device)
         prev_rows = (rows - 1).clamp_(min=0)
         k_prev = k.index_select(0, prev_rows)
         v_prev = v.index_select(0, prev_rows)
-        init = spec.initial_slots().long()
-        k_prev.index_copy_(0, starts, k_pool[init].to(k.dtype))
-        v_prev.index_copy_(0, starts, v_pool[init].to(v.dtype))
+        k_prev.index_copy_(0, starts, k_pool[slots, ent0].to(k.dtype))
+        v_prev.index_copy_(0, starts, v_pool[slots, ent0].to(v.dtype))
         self._blend(
             k_shift[:ndt],
             v_shift[:ndt],
@@ -1012,14 +1056,15 @@ class OlalaDiffTPAAttention(PluggableLayer):
             alpha_v_all[:ndt],
             positions[:ndt],
         )
-        # Store position t's raw K/V into column t.
+        # Store position t's raw K/V into entry t.
         T = spec.max_qlen
         t_idx = torch.arange(T, device=k.device)
         active = t_idx.unsqueeze(0) < qlens.unsqueeze(1)  # (nd, T)
-        dest = torch.where(active, spec.state_cols[:, :T].long(), 0).view(-1)
+        dslot = torch.where(active, slots.unsqueeze(1), 0).view(-1)
+        dent = torch.where(active, t_idx.unsqueeze(0), 0).view(-1)
         src = torch.where(active, starts.unsqueeze(1) + t_idx.unsqueeze(0), 0).view(-1)
-        k_pool[dest] = k.index_select(0, src).to(k_pool.dtype)
-        v_pool[dest] = v.index_select(0, src).to(v_pool.dtype)
+        k_pool[dslot, dent] = k.index_select(0, src).to(k_pool.dtype)
+        v_pool[dslot, dent] = v.index_select(0, src).to(v_pool.dtype)
 
     @staticmethod
     def _alloc_shift(

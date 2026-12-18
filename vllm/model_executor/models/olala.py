@@ -101,6 +101,7 @@ from vllm.model_executor.layers.mamba.olala import (
 from vllm.model_executor.layers.mamba.olala.state import (
     mamba3_state_dtype,
     mamba3_state_shape,
+    replay_spec_tokens,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -1267,6 +1268,7 @@ class OlalaForCausalLM(
             vllm_config.model_config.dtype,
             vllm_config.cache_config.mamba_cache_dtype,
             vllm_config.cache_config.mamba_ssm_cache_dtype,
+            spec_tokens=replay_spec_tokens(vllm_config),
         )
 
     @classmethod
@@ -1285,6 +1287,7 @@ class OlalaForCausalLM(
             d_state=hf_config.mamba_d_state,
             mimo_dim=hf_config.mamba_mimo_dim,
             num_rope_angles=split // 2,
+            spec_tokens=replay_spec_tokens(vllm_config),
         )
 
     @classmethod
